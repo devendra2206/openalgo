@@ -14,6 +14,23 @@ mirror of upstream.
 
 ---
 
+## RULE: hedge first, for every hedged strategy (author, 2026-11-01 and 2026-11-23)
+
+**A short option is never open without its hedge.** This applies to every
+deployed strategy that sells an option with a hedge, and to any new one.
+
+1. **Entry:** BUY the hedge, wait until it is **confirmed filled**, and only
+   then SELL the main leg. Sending both together does not satisfy this rule.
+2. **No hedge, no short.** If no hedge can be found or bought, the main leg is
+   not sold.
+3. **Hedge roll:** BUY the new hedge, wait for its fill, then SELL the old one.
+   If the new hedge cannot be bought, the old one stays.
+4. **Exit:** the reverse. BUY back the short first, then SELL the hedge.
+5. **An unclear order is never re-sent or assumed failed.** After a dropped
+   connection the order may exist, so the hedge is kept and the trader decides.
+
+---
+
 ## How to sync with upstream
 
 `main` must stay a byte-for-byte mirror of `upstream/main` at all times — it's
@@ -2520,3 +2537,14 @@ Tests: `test/test_leaps_hedge_direct.py` (54) and
 `test/test_leaps_hedge_first_simulation.py` (72: the real scripts through
 `run_cycle` across trading days against a simulated broker that fails the run
 if any side is ever short more than it holds long).
+
+
+## Nifty_OI_Positional_MonthlySell_1: a hedge needs a real bid and ask (2026-11-23)
+
+`select_hedge_strike` accepted any strike with a last price, so a stale contract
+could be chosen as the hedge. It now requires an LTP, a bid and an ask, and skips
+a quote flagged `quote_suspect`, at entry and at the weekly roll. No strike with
+a two-sided market means no hedge: no new short, and a roll keeps the old hedge.
+
+Test: `test/test_oi_positional_hedge_quote_simulation.py` (the real script through
+`run_cycle` for two sessions, with the strikes nearest the target unquoted).

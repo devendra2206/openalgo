@@ -1866,10 +1866,14 @@ def select_hedge_strike(client, expiry_compact: str, option_type: str, sold_stri
     target_premium = sold_premium * (config.hedge_premium_pct_of_short / 100.0)
 
     def _candidates_from(resp) -> list:
-        legs = _legs_with_strike(resp, option_type)
+        # A real two-sided market is required (author 2026-11-23): a last price
+        # with no bid or ask can be stale, pick the wrong strike, or not fill.
+        legs = [leg for leg in _legs_with_strike(resp, option_type)
+                if leg.get("ltp") and leg.get("bid") and leg.get("ask")
+                and not leg.get("quote_suspect")]
         if option_type == "CE":
-            return [leg for leg in legs if leg["strike"] > sold_strike and leg.get("ltp")]
-        return [leg for leg in legs if leg["strike"] < sold_strike and leg.get("ltp")]
+            return [leg for leg in legs if leg["strike"] > sold_strike]
+        return [leg for leg in legs if leg["strike"] < sold_strike]
 
     def _reaches_target(cands) -> bool:
         return any(float(leg["ltp"]) <= target_premium for leg in cands)
@@ -1903,7 +1907,7 @@ def select_hedge_strike(client, expiry_compact: str, option_type: str, sold_stri
 
     if not candidates:
         Log.warning(f"[HEDGE_{option_type}] no {option_type} candidate strictly beyond sold "
-                    f"strike {sold_strike} with a usable premium -- no hedge available.")
+                    f"strike {sold_strike} with an LTP, bid and ask -- no hedge available.")
         return None
 
     best = min(candidates, key=lambda leg: abs(float(leg["ltp"]) - target_premium))

@@ -954,7 +954,7 @@ def main():
             for i in range(-count, count + 1):
                 k = 23800 + 50 * i
                 rows.append({"strike": float(k),
-                             "ce": {"ltp": curve(k - 23800)} if k >= 23800 else None,
+                             "ce": {"ltp": curve(k - 23800), "bid": 1.0, "ask": 1.0} if k >= 23800 else None,
                              "pe": None})
             return {"status": "success", "chain": rows}
 
@@ -1131,7 +1131,7 @@ def main():
         hedge fell back to 23600PE at 68.90 against a 26.33 target."""
         def chain(count):
             rows = [{"strike": float(23800 + 50 * i),
-                     "ce": {"ltp": round(max(1.0, 300 - 0.3 * 50 * i), 2)} if i >= 0 else None,
+                     "ce": {"ltp": round(max(1.0, 300 - 0.3 * 50 * i), 2), "bid": 1.0, "ask": 1.0} if i >= 0 else None,
                      "pe": None} for i in range(-count, count + 1)]
             return {"status": "success", "chain": rows}
 
@@ -1291,7 +1291,7 @@ def main():
         for i in range(-count, count + 1):
             k = 23800 + 50 * i
             d = abs(k - 23800)
-            leg = {"ltp": round(max(0.5, 100 - 0.1 * d), 2)}
+            leg = {"ltp": round(max(0.5, 100 - 0.1 * d), 2), "bid": 0.4, "ask": 0.6}
             rows.append({"strike": float(k),
                          "ce": leg if (ot == "CE" and k >= 23800) else None,
                          "pe": leg if (ot == "PE" and k <= 23800) else None})
