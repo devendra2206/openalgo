@@ -52,7 +52,7 @@ class Broker:
 
     def place(self, client, strategy, symbol, exchange, action, quantity):
         if (symbol, action) in self.place_fail:
-            raise RuntimeError("Rejected: no margin")
+            raise self.m.OrderRejected("Rejected: no margin")
         oid = f"O{len(self.orders) + 1}"
         self.orders.append((symbol, action, oid))
         return oid
@@ -62,7 +62,7 @@ class Broker:
         if out[0] == "complete":
             return {"order_status": "complete", "average_price": out[1]}
         if out[0] == "rejected":
-            raise RuntimeError(f"Order {order_id} ended in status 'rejected'")
+            raise self.m.OrderRejected(f"Order {order_id} ended in status 'rejected'")
         raise self.m.OrderNeedsAttention(order_id, "resting at broker")
 
 

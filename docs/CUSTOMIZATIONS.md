@@ -2488,3 +2488,35 @@ order sequence, no hedge found, BUY rejected / not placed / resting then
 filled, old SELL failing and retried, Force Exit waiting, unhedged position,
 state persistence). Removing the Force Exit guard fails it; the pre-change
 roll fails it.
+
+## Both LEAPS strategies: hedge strike by calculation, hedge bought before the short (2026-11-23)
+
+Live on 23-Nov-2026 15:17 a CE entry (27000, Mar-27) was refused 9 times: the
+hedge chain asked for a fixed 30 strikes around spot (25,366), which ends near
+26,850, so the listed and quoted 27500 Dec CE was never requested.
+
+**Strike.** `hedge_strike_candidates()`: sold strike +2% (CE) or -2% (PE),
+rounded to 100, an exact tie going further from the sold strike; then 100
+further out; then 100 closer in; nothing else. `select_hedge_strike()` quotes
+only those contracts with one `multiquotes()` call. Not listed, no bid or ask,
+or `quote_suspect` skips that strike. The same logic serves the monthly roll.
+
+**Entry order.** BUY the hedge, wait for its fill, then SELL the main leg
+(`_watch_hedge_then_sell`, `_sell_main_after_hedge`). Exits are unchanged:
+buy back the short, then sell the hedge.
+- Hedge definitely rejected: nothing is open, flat, tries at the next candle.
+- Main sell definitely rejected: the hedge is sold back (`_abandon_entry`).
+- Outcome unclear (connection error, order resting): the hedge is kept and the
+  trader decides on the error screen, because selling it while a short may
+  exist would leave that short naked.
+- Force Exit between the two legs: the main leg is not sold, the hedge is sold.
+- Restart: a filled hedge with no confirmed main sell is flagged, never acted on.
+
+`OrderRejected` (a `RuntimeError`) now marks a definite broker refusal, so
+unclear errors are no longer treated as "nothing happened". A roll BUY or an
+old-hedge SELL with an unclear outcome is never re-sent (`sell_unclear`).
+
+Tests: `test/test_leaps_hedge_direct.py` (54) and
+`test/test_leaps_hedge_first_simulation.py` (72: the real scripts through
+`run_cycle` across trading days against a simulated broker that fails the run
+if any side is ever short more than it holds long).

@@ -407,88 +407,47 @@ def test_select_main_strike_widens_to_a_later_band_when_earlier_ones_have_no_in_
 # =============================================================================
 # select_hedge_strike()
 # =============================================================================
-def test_select_hedge_strike_ranks_by_strike_distance_not_premium(script_module):
-    sold_strike = 20000.0
-    # target = 20000 * 1.02 = 20400
-    # Candidate A: strike 20400 (distance 0 from target, round-100), expensive premium.
-    # Candidate B: strike 20600 (distance 200 from target, round-100), cheap premium.
-    chain = {"status": "success", "chain": [
-        {"strike": 20400.0, "ce": {"ltp": 500.0, "bid": 499.0, "ask": 501.0}},
-        {"strike": 20600.0, "ce": {"ltp": 5.0, "bid": 4.5, "ask": 5.5}},
-    ]}
+def _hedge_quotes(prices):
+    """multiquotes() client: {strike: (ltp, bid, ask)}; any other strike is unlisted."""
     client = MagicMock()
-    client.optionchain.return_value = chain
 
-    result = script_module.select_hedge_strike(client, "28MAR24", "CE", sold_strike)
+    def multiquotes(symbols):
+        rows = []
+        for item in symbols:
+            strike = float(item["symbol"][len("NIFTY28MAR24"):-2])
+            if strike in prices:
+                ltp, bid, ask = prices[strike]
+                rows.append({"symbol": item["symbol"], "data": {"ltp": ltp, "bid": bid, "ask": ask}})
+            else:
+                rows.append({"symbol": item["symbol"], "error": "Symbol not found"})
+        return {"status": "success", "results": rows}
 
-    assert result is not None
-    assert result["strike"] == 20400.0  # closer to target 20400 by strike distance, despite the higher premium
-
-
-def test_select_hedge_strike_rejects_non_round_100_strikes(script_module):
-    """A strike not on the 100-pt grid must never be chosen, even when it
-    is numerically closer to the 2% target than any round-100 candidate."""
-    sold_strike = 20000.0
-    # target = 20000 * 1.02 = 20400
-    chain = {"status": "success", "chain": [
-        {"strike": 20350.0, "ce": {"ltp": 5.0, "bid": 4.5, "ask": 5.5}},   # distance 50 -- closer, but NOT round-100
-        {"strike": 20500.0, "ce": {"ltp": 5.0, "bid": 4.5, "ask": 5.5}},   # distance 100 -- farther, but round-100
-    ]}
-    client = MagicMock()
-    client.optionchain.return_value = chain
-
-    result = script_module.select_hedge_strike(client, "28MAR24", "CE", sold_strike)
-
-    assert result is not None
-    assert result["strike"] == 20500.0  # the only round-100 candidate, despite being farther numerically
+    client.multiquotes.side_effect = multiquotes
+    return client
 
 
-def test_select_hedge_strike_rejects_wrong_side_even_if_numerically_closer(script_module):
-    """For a sold CE, a hedge candidate must be strictly ABOVE sold_strike.
-    A candidate below sold_strike is rejected even when its raw distance to
-    the 2% target is smaller than any valid candidate's."""
-    sold_strike = 20500.0
-    # target = 20500 * 1.02 = 20910
-    chain = {"status": "success", "chain": [
-        {"strike": 20490.0, "ce": {"ltp": 10.0, "bid": 9.5, "ask": 10.5}},   # WRONG side -- distance to target = 420
-        {"strike": 21500.0, "ce": {"ltp": 3.0, "bid": 2.5, "ask": 3.5}},     # correct side -- distance = 590 (farther)
-    ]}
-    client = MagicMock()
-    client.optionchain.return_value = chain
+def test_select_hedge_strike_is_two_percent_from_the_sold_strike(script_module):
+    client = _hedge_quotes({20400.0: (500.0, 499.0, 501.0), 20500.0: (5.0, 4.5, 5.5)})
+    result = script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0)
+    assert result["strike"] == 20400.0   # by strike, despite the higher premium
+    client.optionchain.assert_not_called()
 
-    result = script_module.select_hedge_strike(client, "28MAR24", "CE", sold_strike)
 
-    assert result is not None
-    assert result["strike"] == 21500.0  # the only valid (correct-side) candidate, despite being farther numerically
+def test_select_hedge_strike_tries_further_out_then_closer_in(script_module):
+    client = _hedge_quotes({20500.0: (5.0, 4.5, 5.5), 20300.0: (9.0, 8.5, 9.5)})
+    assert script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0)["strike"] == 20500.0
+    client = _hedge_quotes({20300.0: (9.0, 8.5, 9.5)})
+    assert script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0)["strike"] == 20300.0
 
 
 def test_select_hedge_strike_rejects_stale_no_bid_ask_candidate(script_module):
-    """A strike with a nonzero ltp but no genuine two-sided market (missing
-    bid/ask) must never be selected -- same liquidity guard as
-    select_main_strike(), so the hedge is never bought against a stale
-    quote at MARKET price."""
-    sold_strike = 20000.0
-    chain = {"status": "success", "chain": [
-        {"strike": 20400.0, "ce": {"ltp": 5.0, "bid": 0, "ask": 0}},        # stale -- no real market
-        {"strike": 21000.0, "ce": {"ltp": 4.0, "bid": 3.5, "ask": 4.5}},    # genuinely liquid, farther out
-    ]}
-    client = MagicMock()
-    client.optionchain.return_value = chain
-
-    result = script_module.select_hedge_strike(client, "28MAR24", "CE", sold_strike)
-
-    assert result is not None
-    assert result["strike"] == 21000.0  # the only genuinely liquid candidate
+    client = _hedge_quotes({20400.0: (5.0, 0, 0), 20500.0: (4.0, 3.5, 4.5)})
+    assert script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0)["strike"] == 20500.0
 
 
-def test_select_hedge_strike_returns_none_when_no_valid_side_candidate(script_module):
-    chain = {"status": "success", "chain": [{"strike": 19000.0, "ce": {"ltp": 10.0}}]}
-    client = MagicMock()
-    client.optionchain.return_value = chain
-
-    result = script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0)
-
-    assert result is None
+def test_select_hedge_strike_returns_none_beyond_100_points_of_the_target(script_module):
+    client = _hedge_quotes({20200.0: (9.0, 8.5, 9.5), 20600.0: (2.0, 1.5, 2.5)})
+    assert script_module.select_hedge_strike(client, "28MAR24", "CE", 20000.0) is None
 
 
 # =============================================================================
@@ -901,7 +860,7 @@ def test_enter_position_worker_retries_strike_selection_until_success(script_mod
     monkeypatch.setattr(script_module, "select_hedge_strike",
                          lambda *a, **k: {"strike": 20900.0, "premium": 10.0})
     monkeypatch.setattr(script_module, "place", lambda *a, **k: "ORDX")
-    monkeypatch.setattr(engine, "_watch_entry_fill", lambda *a, **k: None)
+    monkeypatch.setattr(engine, "_watch_hedge_then_sell", lambda *a, **k: None)
 
     engine._enter_position_worker("CE")
 
@@ -953,6 +912,7 @@ def test_reconcile_hedge_entry_rejected_clears_all_hedge_fields(script_module, e
     just the order id -- so the position accurately shows as unhedged
     rather than 'looks hedged' with nothing live at the broker."""
     pos = engine.state.position
+    pos.entry_filled = True   # the short is open: only its hedge failed
     pos.side = "CE"
     pos.short_symbol = "NIFTY28MAR2420000CE"
     pos.hedge_symbol = "NIFTY25SEP2420800CE"
@@ -981,6 +941,7 @@ def test_resolve_leg_error_cancel_terminal_hedge_entry_clears_all_hedge_fields(s
     """Cancel on a terminally-rejected hedge-entry error must clear ALL
     hedge fields, not just the order id."""
     pos = engine.state.position
+    pos.entry_filled = True   # the short is open: only its hedge failed
     pos.side = "PE"
     pos.short_symbol = "NIFTY28MAR2420000PE"
     pos.hedge_symbol = "NIFTY25SEP2420800PE"

@@ -59,15 +59,17 @@ open position's own main leg never rolls mid-trade.
 
 Monthly hedge
 ------------------------------------------------------------------------
-Same side as the sold leg, further OTM, nearest LISTED strike ~2% away from
-the ORIGINAL SOLD STRIKE -- fixed at entry, every recurring roll re-targets
-that same 2% band around the ORIGINAL sold strike, never the market's
-current level. Selected by strike-DISTANCE (abs(strike - target_strike)),
-not premium. Lives on its own, SHORTER monthly contract, always a different
-expiry than the main leg's quarterly one -- select_hedge_strike() always
-fetches its own fresh optionchain() call rather than reusing the main leg's
-scan (documented explicitly below so this is never "optimized" into an
-incorrect reuse).
+Same side as the sold leg, further OTM. The strike is calculated, not scanned
+(author 2026-11-23): sold strike +2% (CE) or -2% (PE), rounded to the nearest
+100, an exact tie going further from the sold strike. If that contract has no
+two-sided market, 100 further out, then 100 closer in; nothing else. Only
+those contracts are quoted (one multiquotes() call, no option chain). Measured
+from the ORIGINAL SOLD STRIKE at entry and at every roll, never the market's
+current level. Lives on its own, SHORTER monthly contract.
+
+Entry order (author 2026-11-23): BUY the hedge, wait for its fill, then SELL
+the main leg. A rejected main-leg sell sells the hedge back; an unclear outcome
+goes to the trader, because the hedge must not be sold while a short may exist.
 
 Hedge's own expiry: day-of-month > 15 (16th onward) -> next month's own last
 weekly expiry; day <= 15 -> current month's own last weekly expiry. This is
@@ -102,8 +104,8 @@ the hedge's optionchain() (30 strikes each side, with quotes) timed out on
 the 12s client and the strategy correctly refused to sell naked, then waited
 for the next candle. On Shoonya that call takes about 10s (measured
 05-Nov-2026: 30 strikes 10.0s, 60 strikes 19.4s), so 12s had no headroom.
-  - Option-chain calls (main strike scan, hedge selection at entry and at
-    the monthly roll) use their own client with a 60s timeout
+  - Option-chain calls (the main strike scan; the hedge no longer uses a
+    chain, see "Monthly hedge") use their own client with a 60s timeout
     (Environment.chain_timeout). Orders, quotes and history keep 12s / 3s,
     so anything that places or checks an order still fails fast.
   - The main strike AND the hedge are each retried every
@@ -168,6 +170,7 @@ import calendar
 import copy
 import csv
 import json
+import math
 import logging
 import os
 import queue
@@ -1221,52 +1224,59 @@ def select_main_strike(client, spot: float, side: str, expiry_compact: str) -> O
     return min(pool, key=lambda c: c["diff"])
 
 
-def select_hedge_strike(client, expiry_compact: str, side: str, sold_strike: float) -> Optional[dict]:
-    """Strike-DISTANCE ranking (abs(strike - target_strike)), NOT premium --
-    unlike select_main_strike above. target_strike is ~2% away from
-    `sold_strike`, always applied against the ORIGINAL sold strike (fixed at
-    entry -- callers must pass pos.short_strike unchanged on every
-    recurring roll, never the market's current level). Candidates are
-    restricted to round config.hedge_strike_round (100-pt) multiples --
-    NIFTY lists 50-pt strikes near spot, but the hedge must sit on the same
-    100-pt grid as the main leg's own 500-pt strikes, not an arbitrary
-    50-pt one.
-
-    *** Important divergence from the OI Positional donor's own
-    select_hedge_strike(): there, the sold leg and hedge share the SAME
-    monthly expiry, so reusing one optionchain() response from the short-
-    strike scan is a real optimization. HERE the main leg is quarterly and
-    the hedge is monthly -- always DIFFERENT contracts, so this function
-    always fetches its own fresh optionchain() call. Do not "optimize" this
-    into reusing select_main_strike()'s chain response -- that would be
-    querying the wrong expiry entirely. ***"""
+def hedge_strike_candidates(side: str, sold_strike: float) -> list:
+    """The hedge strikes to try, in order (author 2026-11-23): the sold strike
+    +2% (CE) or -2% (PE) rounded to the nearest 100, then 100 further out,
+    then 100 closer in. An exact tie rounds AWAY from the sold strike (22500 CE
+    -> 22950 -> 23000; 22500 PE -> 22050 -> 22000). A strike at or inside the
+    sold strike is never offered."""
     direction = 1 if side == "CE" else -1
-    target_strike = sold_strike * (1 + direction * config.hedge_pct / 100.0)
+    step = config.hedge_strike_round
+    target = round(sold_strike * (1 + direction * config.hedge_pct / 100.0), 6)
+    units = target / step
+    nearest = (math.floor(units + 0.5) if side == "CE" else math.ceil(units - 0.5)) * step
+    ordered = [nearest, nearest + direction * step, nearest - direction * step]
+    return [float(k) for k in ordered if direction * (k - sold_strike) > 0]
 
-    resp = client.optionchain(underlying=UNDERLYING_SYMBOL, exchange=UNDERLYING_SPOT_EXCHANGE,
-                               expiry_date=expiry_compact, strike_count=30, with_quotes=True)
-    if resp.get("status") != "success" or not resp.get("chain"):
-        Log.warning(f"[HEDGE_{side}] optionchain() failed for expiry {expiry_compact}: {resp}")
+
+def select_hedge_strike(client, expiry_compact: str, side: str, sold_strike: float) -> Optional[dict]:
+    """The first of hedge_strike_candidates() with a real two-sided market.
+
+    No option chain (author 2026-11-23): the strike is arithmetic on the sold
+    strike, so only those contracts are quoted, in one multiquotes() call.
+    The fixed 30-strike chain used before stopped about 1,500 points above
+    spot, so on 23-Nov-2026 (NIFTY 25,366, sold 27000 CE) the listed and
+    quoted 27500 CE was never requested and the entry was refused.
+
+    A contract that is not listed, has no bid or ask, or is flagged
+    quote_suspect is skipped. None means no usable hedge: the caller never
+    sells without one."""
+    strikes = hedge_strike_candidates(side, sold_strike)
+    symbol_for = {k: f"{UNDERLYING_SYMBOL}{expiry_compact}{int(k)}{side}" for k in strikes}
+    resp = client.multiquotes(symbols=[{"symbol": s, "exchange": OPTIONS_EXCHANGE}
+                                       for s in symbol_for.values()])
+    if not isinstance(resp, dict) or resp.get("status") != "success":
+        Log.warning(f"[HEDGE_{side}] multiquotes() failed for {list(symbol_for.values())}: {resp}")
         return None
-    legs = _legs_with_strike(resp, side)
-    # Require a genuine two-sided market -- same guard as select_main_strike().
-    # Without this, a stale/zero ltp on an illiquid far-OTM strike could be
-    # bought at MARKET price with no real quote at all.
-    legs = [l for l in legs if l.get("ltp") and l.get("bid") and l.get("ask")]
-    if side == "CE":
-        candidates = [l for l in legs if l["strike"] > sold_strike]
-    else:
-        candidates = [l for l in legs if l["strike"] < sold_strike]
-    # Hedge strike must be a round-100 multiple -- NIFTY lists 50-pt strikes
-    # near spot but this leg is meant to sit on the same 100-pt grid as the
-    # main leg's own 500-pt-multiple strikes, not an arbitrary 50-pt one.
-    candidates = [l for l in candidates if l["strike"] % config.hedge_strike_round == 0]
-    if not candidates:
-        Log.warning(f"[HEDGE_{side}] no candidate strictly beyond sold strike {sold_strike} "
-                    f"on a {config.hedge_strike_round}-pt strike with a usable premium -- "
-                    f"no hedge available.")
-        return None
-    return min(candidates, key=lambda l: abs(l["strike"] - target_strike))
+    by_symbol = {r.get("symbol"): r for r in resp.get("results") or []}
+    rejected = []
+    for strike in strikes:
+        symbol = symbol_for[strike]
+        row = by_symbol.get(symbol) or {}
+        data = row.get("data") or {}
+        ltp, bid, ask = data.get("ltp"), data.get("bid"), data.get("ask")
+        if not row or row.get("error"):
+            rejected.append(f"{int(strike)} not listed or no quote")
+        elif data.get("quote_suspect") or not (ltp and bid and ask):
+            rejected.append(f"{int(strike)} no two-sided market (ltp={ltp} bid={bid} ask={ask})")
+        else:
+            Log.info(f"[HEDGE_{side}] chosen {symbol} for sold strike {sold_strike:.0f}: "
+                     f"ltp={ltp} bid={bid} ask={ask}"
+                     + (f" (skipped: {'; '.join(rejected)})" if rejected else ""))
+            return {"strike": strike, "ltp": float(ltp), "bid": float(bid), "ask": float(ask)}
+    Log.warning(f"[HEDGE_{side}] no usable hedge for sold strike {sold_strike:.0f} on "
+                f"{expiry_compact}: {'; '.join(rejected)}.")
+    return None
 
 
 ###############################################################################
@@ -1464,6 +1474,11 @@ def _crossed_above(prev_rsi: Optional[float], cur_rsi: float, threshold: float) 
 # ORDER PLACEMENT / FILL HANDLING -- identical conventions to every other
 # deployed script in this project (docs/prd/python-strategies-order-error-recovery.md)
 ###############################################################################
+class OrderRejected(RuntimeError):
+    """The broker definitely refused or cancelled this order, so nothing is
+    resting or filled. Distinct from an exception whose outcome is unclear."""
+
+
 class OrderNeedsAttention(Exception):
     def __init__(self, order_id: str, message: str):
         super().__init__(message)
@@ -1499,7 +1514,7 @@ def _reprice_and_wait_once(client, order_id: str, strategy: str, symbol: str, ex
         status = str(data.get("order_status", "")).lower()
         if status in {"complete", "rejected", "cancelled", "canceled"}:
             if status != "complete":
-                raise RuntimeError(f"Order {order_id} ended in status '{status}': {data}")
+                raise OrderRejected(f"Order {order_id} ended in status '{status}': {data}")
             return data
         _time.sleep(config.fill_poll_interval)
     return None
@@ -1516,7 +1531,7 @@ def poll_fill(client, orderid: str, strategy: str, symbol: str, exchange: str,
             status = str(data.get("order_status", "")).lower()
             if status in {"complete", "rejected", "cancelled", "canceled"}:
                 if status != "complete":
-                    raise RuntimeError(f"Order {orderid} ended in status '{status}': {data}")
+                    raise OrderRejected(f"Order {orderid} ended in status '{status}': {data}")
                 return data
             _time.sleep(config.fill_poll_interval)
         return None
@@ -1560,7 +1575,7 @@ def place(client, strategy: str, symbol: str, exchange: str, action: str, quanti
             raise
         if resp.get("status") == "success":
             return resp["orderid"]
-        last_exc = RuntimeError(f"placeorder failed for {symbol} {action}: {resp}")
+        last_exc = OrderRejected(f"placeorder failed for {symbol} {action}: {resp}")
         Log.warning(f"placeorder attempt {attempt}/{config.place_order_max_attempts} "
                     f"rejected for {symbol} {action}: {resp}")
         if attempt < config.place_order_max_attempts:
@@ -2111,22 +2126,133 @@ class StrategyEngine:
             self.state.position = pos
             self.save_state()
 
+            # Hedge FIRST (author 2026-11-23): the short is never open without one.
             try:
-                order_id = place(self.client, self.env.strategy_tag, symbol, OPTIONS_EXCHANGE, "SELL", config.quantity)
-            except Exception as exc:
-                Log.exception(f"Entry: short entry placeorder failed for {symbol}: {exc}")
-                self._enter_error_mode("", "entry_failed", "terminal", "", str(exc))
+                hedge_order_id = place(self.client, self.env.strategy_tag, hedge_symbol,
+                                       OPTIONS_EXCHANGE, "BUY", config.quantity)
+            except OrderRejected as exc:
+                self._abandon_entry(f"the hedge {hedge_symbol} was rejected ({exc})")
                 return
-
-            self.state.trade_count += 1
-            pos.entry_order_id = order_id
+            except Exception as exc:
+                Log.exception(f"Entry: hedge entry placeorder failed for {hedge_symbol}: {exc}")
+                self._enter_error_mode("", "hedge_entry_failed", "terminal", "", str(exc))
+                return
+            pos.hedge_entry_order_id = hedge_order_id
             self.save_state()
 
             handed_off = True
-            self._watch_entry_fill(order_id, symbol, hedge_symbol)
+            self._watch_hedge_then_sell(hedge_order_id, symbol, hedge_symbol)
         finally:
             if not handed_off:
                 self._pending_fills.discard("position")
+
+    def _record_hedge_entry(self, pos, fill, hedge_symbol):
+        pos.hedge_entry_px = float(fill.get("average_price") or fill.get("price") or 0.0)
+        pos.hedge_entry_filled = True
+        # Already in the month the 18th-of-month roll would choose, so today
+        # must not also roll it (observed live 2026-10-20).
+        pos.last_hedge_roll_date = datetime.now(IST).date().isoformat()
+        self.price_stream.add_instruments([{"symbol": hedge_symbol, "exchange": OPTIONS_EXCHANGE}])
+        self.save_state()
+        Log.info(f"Hedge entry filled: {hedge_symbol}@{pos.hedge_entry_px} qty={pos.quantity} "
+                 f"-- now selling {pos.short_symbol}.")
+
+    def _abandon_entry(self, why: str, sell_now: bool = False):
+        """Give up an entry whose main leg was never opened. A hedge already
+        bought becomes a leftover and is sold back; `sell_now` only from a
+        thread already holding the "position" guard."""
+        pos = self.state.position
+        had_hedge = bool(pos.hedge_symbol and pos.hedge_entry_filled and not pos.entry_filled)
+        if had_hedge:
+            self.state.leftover_hedges.append({
+                "symbol": pos.hedge_symbol, "quantity": int(pos.quantity),
+                "entry_px": float(pos.hedge_entry_px), "entry_time": pos.entry_time,
+                "expiry": pos.hedge_expiry, "execution_id": pos.execution_id, "sell_order_id": "",
+            })
+        hedge_symbol = pos.hedge_symbol
+        self.state.position = LeapsPosition()
+        self.save_state()
+        tail = f" The hedge {hedge_symbol} is being sold back." if had_hedge else " Nothing is open."
+        Log.warning(f"Entry abandoned: {why}.{tail}")
+        self._notify_telegram_error_bg(f"Entry not taken: {why}.{tail}")
+        if had_hedge and sell_now:
+            self._sell_leftover_hedges()
+
+    def _watch_hedge_then_sell(self, hedge_order_id, symbol, hedge_symbol):
+        """Runs on _fill_executor. Confirms the HEDGE fill, then sells the
+        main leg (author 2026-11-23: hedge first, so the short is never open
+        without one). Holds _pending_fills for the whole chain."""
+        try:
+            try:
+                fill = poll_fill(self.client, hedge_order_id, self.env.strategy_tag, hedge_symbol,
+                                 OPTIONS_EXCHANGE, "BUY", config.quantity)
+            except OrderNeedsAttention as exc:
+                self._enter_error_mode(hedge_order_id, "hedge_entry_failed", "resting", exc.order_id, str(exc))
+                return
+            except OrderRejected as exc:
+                self._abandon_entry(f"the hedge {hedge_symbol} did not fill ({exc})")
+                return
+            except Exception as exc:
+                Log.exception(f"Entry: hedge entry fill-poll failed for {hedge_symbol}: {exc}")
+                self._enter_error_mode(hedge_order_id, "hedge_entry_failed", "resting", hedge_order_id, str(exc))
+                return
+            pos = self.state.position
+            if pos.hedge_entry_order_id != hedge_order_id:
+                return  # guard vs. a superseded/stale order
+            self._record_hedge_entry(pos, fill, hedge_symbol)
+            self._sell_main_after_hedge()
+        finally:
+            self._pending_fills.discard("position")
+
+    def _continue_entry_after_hedge(self):
+        try:
+            self._sell_main_after_hedge()
+        finally:
+            self._pending_fills.discard("position")
+
+    def _sell_main_after_hedge(self):
+        """The hedge is filled: sell the main leg. A clean rejection sells the
+        hedge back. An unclear outcome goes to the trader, because selling the
+        hedge while a short may exist would leave that short naked."""
+        pos = self.state.position
+        symbol = pos.short_symbol
+        if self._force_exit_pending:
+            self._abandon_entry("a Force Exit was requested before the main leg was sold", sell_now=True)
+            return
+        try:
+            order_id = place(self.client, self.env.strategy_tag, symbol, OPTIONS_EXCHANGE, "SELL", config.quantity)
+        except OrderRejected as exc:
+            self._abandon_entry(f"the sell of {symbol} was rejected ({exc})", sell_now=True)
+            return
+        except Exception as exc:
+            Log.exception(f"Entry: short entry placeorder failed for {symbol}: {exc}")
+            self._enter_error_mode("", "entry_failed", "terminal", "", str(exc))
+            return
+        self.state.trade_count += 1
+        pos.entry_order_id = order_id
+        self.save_state()
+        try:
+            fill = poll_fill(self.client, order_id, self.env.strategy_tag, symbol,
+                             OPTIONS_EXCHANGE, "SELL", config.quantity)
+        except OrderNeedsAttention as exc:
+            self._enter_error_mode(order_id, "entry_failed", "resting", exc.order_id, str(exc))
+            return
+        except OrderRejected as exc:
+            self.state.trade_count = max(0, self.state.trade_count - 1)
+            self._abandon_entry(f"the sell of {symbol} did not fill ({exc})", sell_now=True)
+            return
+        except Exception as exc:
+            Log.exception(f"Entry: short entry fill-poll failed for {symbol}: {exc}")
+            self._enter_error_mode(order_id, "entry_failed", "resting", order_id, str(exc))
+            return
+        if self.state.position.entry_order_id != order_id:
+            return
+        pos.entry_px = float(fill.get("average_price") or fill.get("price") or 0.0)
+        pos.entry_filled = True
+        self.price_stream.add_instruments([{"symbol": symbol, "exchange": OPTIONS_EXCHANGE}])
+        self.save_state()
+        Log.info(f"Short entry filled: {symbol}@{pos.entry_px} qty={config.quantity} side={pos.side} "
+                 f"-- position fully open.")
 
     def _watch_entry_fill(self, order_id, symbol, hedge_symbol):
         """Runs on _fill_executor. Confirms the SHORT leg's fill, then --
@@ -2157,6 +2283,8 @@ class StrategyEngine:
             self.price_stream.add_instruments([{"symbol": symbol, "exchange": OPTIONS_EXCHANGE}])
             self.save_state()
             Log.info(f"Short entry filled: {symbol}@{entry_px} qty={config.quantity} side={pos.side}")
+            if pos.hedge_entry_filled:
+                return   # hedge-first entry resumed by Retry: nothing more to buy
 
             try:
                 hedge_order_id = place(self.client, self.env.strategy_tag, hedge_symbol,
@@ -2656,10 +2784,17 @@ class StrategyEngine:
             try:
                 new_order_id = place(self.client, self.env.strategy_tag, new_hedge_symbol,
                                      OPTIONS_EXCHANGE, "BUY", pos.quantity)
-            except Exception as exc:
-                Log.exception(f"Hedge roll: new hedge placeorder failed for {new_hedge_symbol}: {exc}")
+            except OrderRejected as exc:
+                Log.warning(f"Hedge roll: new hedge order rejected for {new_hedge_symbol}: {exc}")
                 self.state.pending_roll = {}
-                keep_old(f"the BUY of {new_hedge_symbol} could not be placed ({exc})")
+                keep_old(f"the BUY of {new_hedge_symbol} was rejected ({exc})")
+                return
+            except Exception as exc:
+                # Unclear: the order may exist. pending_roll stays with no
+                # order id, and _settle_roll_and_leftovers alerts the trader.
+                Log.exception(f"Hedge roll: new hedge placeorder unclear for {new_hedge_symbol}: {exc}")
+                pos.last_hedge_roll_date = today.isoformat()
+                self.save_state()
                 return
             self.state.pending_roll["order_id"] = new_order_id
             pos.last_hedge_roll_date = today.isoformat()
@@ -2668,7 +2803,7 @@ class StrategyEngine:
             try:
                 new_fill = poll_fill(self.client, new_order_id, self.env.strategy_tag, new_hedge_symbol,
                                      OPTIONS_EXCHANGE, "BUY", pos.quantity)
-            except (RuntimeError, TimeoutError) as exc:
+            except OrderRejected as exc:
                 # Rejected / cancelled at the broker: nothing was bought.
                 self.state.pending_roll = {}
                 keep_old(f"the BUY of {new_hedge_symbol} did not fill ({exc})")
@@ -2797,6 +2932,15 @@ class StrategyEngine:
         for old in list(self.state.leftover_hedges):
             symbol = old["symbol"]
             expiry = date.fromisoformat(old["expiry"]) if old.get("expiry") else None
+            if old.get("sell_unclear"):
+                # Waiting on the trader. Past its expiry it no longer exists
+                # either way, so the row is dropped without guessing a price.
+                if expiry is not None and expiry < today:
+                    self.state.leftover_hedges = [h for h in self.state.leftover_hedges if h is not old]
+                    self.save_state()
+                    Log.warning(f"Old hedge {symbol} expired with its SELL unconfirmed -- removed "
+                                f"from tracking, no P&L booked.")
+                continue
             if expiry is not None and expiry < today:
                 Log.warning(f"Old hedge {symbol} expired on {expiry:%d-%b} unsold -- booked at 0.00.")
                 self._book_leftover(old, 0.0, "hedge_expired")
@@ -2821,8 +2965,19 @@ class StrategyEngine:
                 try:
                     order_id = place(self.client, self.env.strategy_tag, symbol,
                                      OPTIONS_EXCHANGE, "SELL", int(old["quantity"]))
+                except OrderRejected as exc:
+                    self._leftover_alert(old, f"SELL was rejected ({exc})")
+                    continue
                 except Exception as exc:
-                    self._leftover_alert(old, f"SELL could not be placed ({exc})")
+                    # The SELL may have reached the broker. A second one could
+                    # leave this option short, so stop and ask the trader.
+                    old["sell_unclear"] = True
+                    self.save_state()
+                    Log.exception(f"Old hedge {symbol}: SELL outcome unclear: {exc}")
+                    self._notify_telegram_error_bg(
+                        f"The SELL of old hedge {symbol} may or may not have reached the broker. "
+                        f"The strategy will NOT send it again. Check your positions and square "
+                        f"it off by hand if it is still held.")
                     continue
                 old["sell_order_id"] = order_id
                 self.save_state()
@@ -2830,7 +2985,7 @@ class StrategyEngine:
                 try:
                     fill = poll_fill(self.client, order_id, self.env.strategy_tag, symbol,
                                      OPTIONS_EXCHANGE, "SELL", int(old["quantity"]))
-                except (RuntimeError, TimeoutError) as exc:
+                except OrderRejected as exc:
                     old["sell_order_id"] = ""
                     self.save_state()
                     self._leftover_alert(old, f"SELL did not fill ({exc})")
@@ -2954,13 +3109,13 @@ class StrategyEngine:
                 )
                 return
             if kind == "terminal":
-                if error_state == "entry_failed":
-                    # The short leg never entered -- the whole attempted
-                    # position is abandoned (no hedge was ever placed yet).
+                if error_state == "entry_failed" or not pos.entry_filled:
+                    # The short never opened: the attempt is abandoned, and a
+                    # hedge already bought is sold back by the housekeeping.
                     self.price_stream.remove_instruments(
                         [{"symbol": pos.short_symbol, "exchange": OPTIONS_EXCHANGE}]
                     )
-                    self.state.position = LeapsPosition()
+                    self._abandon_entry("the entry was cancelled from the error screen")
                 else:
                     # Hedge entry never filled -- the short leg is already
                     # live; leave it open (don't discard the whole position)
@@ -3029,6 +3184,12 @@ class StrategyEngine:
             self.save_state()
             self._push_leg_error_bg(LEG_KEY, pos, clear=True)
             ack_pending_action(self.env, LEG_KEY)
+            if is_hedge and not pos.entry_filled and not pos.entry_order_id:
+                # Hedge-first entry: the hedge is confirmed, the main leg is next.
+                pos.last_hedge_roll_date = datetime.now(IST).date().isoformat()
+                self.save_state()
+                self._pending_fills.add("position")
+                self._fill_executor.submit(self._continue_entry_after_hedge)
 
     def _do_retry_resolution(self, error_state, kind, symbol, order_action, quantity):
         try:
@@ -3117,6 +3278,10 @@ class StrategyEngine:
             pos.error_order_id = ""
             self.save_state()
             self._push_leg_error_bg(LEG_KEY, pos, clear=True)
+            if error_state == "hedge_entry_failed" and not pos.entry_filled and not pos.entry_order_id:
+                self._fill_executor.submit(self._watch_hedge_then_sell, resume_order_id,
+                                           pos.short_symbol, symbol)
+                return
             if error_state == "hedge_entry_failed":
                 def _watch_hedge_only():
                     try:
@@ -3170,6 +3335,8 @@ class StrategyEngine:
                 self.price_stream.add_instruments([{"symbol": symbol, "exchange": OPTIONS_EXCHANGE}])
                 self.save_state()
                 Log.info(f"Entry filled during Cancel's final chance: {symbol}")
+                if is_hedge and not pos.entry_filled:
+                    self._abandon_entry("the entry was cancelled after its hedge filled", sell_now=True)
             else:
                 try:
                     self.client.cancelorder(order_id=order_id, strategy=self.env.strategy_tag)
@@ -3177,7 +3344,7 @@ class StrategyEngine:
                     Log.warning(f"cancelorder failed while abandoning entry ({exc}) -- clearing local "
                                 f"position anyway; verify manually at the broker.")
                 self.price_stream.remove_instruments([{"symbol": symbol, "exchange": OPTIONS_EXCHANGE}])
-                if is_hedge:
+                if is_hedge and pos.entry_filled:
                     # Never bought -- clear ALL hedge fields, not just the
                     # order id, so the position accurately shows as
                     # unhedged rather than "looks hedged" with nothing
@@ -3192,7 +3359,7 @@ class StrategyEngine:
                         "UNHEDGED, needs manual attention."
                     )
                 else:
-                    self.state.position = LeapsPosition()
+                    self._abandon_entry("the entry was cancelled from the error screen", sell_now=True)
                 self.save_state()
             self._push_leg_error_bg(LEG_KEY, self.state.position, clear=True)
         except Exception as exc:
@@ -3356,7 +3523,9 @@ class StrategyEngine:
             # position as "attempting entry" (short_symbol set,
             # entry_order_id empty) BEFORE calling place(). Never guess --
             # flag for a human to verify against the broker directly.
-            pos.error_state = "entry_failed"
+            # Hedge-first: with no hedge filled, the BUY is the leg in doubt.
+            ambiguous_leg = "entry_failed" if pos.hedge_entry_filled else "hedge_entry_failed"
+            pos.error_state = ambiguous_leg
             pos.error_kind = "terminal"
             pos.error_order_id = ""
             pos.error_message = (
@@ -3367,9 +3536,27 @@ class StrategyEngine:
                 "with the real fill price if it was."
             )
             pos.error_since = datetime.now(IST).isoformat()
-            push_leg_error(self.env, LEG_KEY, pos, action="SELL")
+            push_leg_error(self.env, LEG_KEY, pos,
+                           action="SELL" if ambiguous_leg == "entry_failed" else "BUY")
             self.save_state()
             Log.error("reconcile: ambiguous pre-placeorder crash window -- flagged for manual verification.")
+            return
+        # A restart found the hedge filled and the main leg not yet sold.
+        pos = self.state.position
+        if (pos.short_symbol and not pos.error_state and pos.hedge_entry_filled
+                and not pos.entry_filled and not pos.entry_order_id):
+            pos.error_state = "entry_failed"
+            pos.error_kind = "terminal"
+            pos.error_order_id = ""
+            pos.error_message = (
+                f"A restart stopped this entry after the hedge {pos.hedge_symbol} filled and before "
+                f"{pos.short_symbol} was confirmed sold. Check the broker: Retry sells it, Cancel "
+                f"sells the hedge back, Manually Completed records a sale that already happened."
+            )
+            pos.error_since = datetime.now(IST).isoformat()
+            push_leg_error(self.env, LEG_KEY, pos, action="SELL")
+            self.save_state()
+            Log.error(f"reconcile: {pos.error_message}")
 
     def _reconcile_one(self, pos, order_id, error_state, symbol, action):
         try:
@@ -3415,9 +3602,12 @@ class StrategyEngine:
         if status in {"rejected", "cancelled", "canceled"}:
             if error_state == "entry_failed":
                 self.state.trade_count = max(0, self.state.trade_count - 1)
-                self.state.position = LeapsPosition()
+                self._abandon_entry(f"the sell order {order_id} was rejected or cancelled during a restart")
                 Log.info(f"reconcile: short entry {order_id} was genuinely rejected/cancelled -- "
                          f"clearing the position, safe to re-evaluate fresh.")
+            elif error_state == "hedge_entry_failed" and not pos.entry_filled and not pos.entry_order_id:
+                # Hedge-first: neither leg is open.
+                self._abandon_entry(f"the hedge order {order_id} was rejected or cancelled during a restart")
             elif error_state == "hedge_entry_failed":
                 # Never bought -- clear ALL hedge fields, not just the order
                 # id, so the position accurately shows as unhedged rather
@@ -3492,7 +3682,18 @@ class StrategyEngine:
         appeared there, even though it was genuinely filled."""
         pos = self.state.position
         if not pos.short_symbol or not pos.entry_filled:
-            return self._leftover_rows()
+            rows = self._leftover_rows()
+            if pos.hedge_symbol and pos.hedge_entry_filled:
+                ltp = self.price_stream.get_ltp(pos.hedge_symbol, OPTIONS_EXCHANGE, config.ws_stale_seconds)
+                if ltp is None:
+                    ltp = pos.hedge_entry_px
+                rows.insert(0, {
+                    "leg_key": f"{LEG_KEY}_HEDGE", "symbol": pos.hedge_symbol, "direction": "LONG",
+                    "quantity": pos.quantity, "entry_price": pos.hedge_entry_px, "current_price": ltp,
+                    "pnl": (ltp - pos.hedge_entry_px) * pos.quantity, "entry_time": pos.entry_time,
+                    "execution_id": pos.execution_id,
+                })
+            return rows
         short_ltp = self.price_stream.get_ltp(pos.short_symbol, OPTIONS_EXCHANGE, config.ws_stale_seconds)
         if short_ltp is None:
             short_ltp = pos.entry_px  # last-known fallback -- never fabricate movement
@@ -3532,7 +3733,7 @@ class StrategyEngine:
         pos = self.state.position
         if pos.error_state:
             return False
-        if self.state.pending_roll or self.state.leftover_hedges:
+        if self.state.pending_roll or any(not h.get("sell_unclear") for h in self.state.leftover_hedges):
             return False   # settled / sold by _dispatch_housekeeping, then flat
         if not pos.side:
             if "position" in self._pending_fills:
@@ -3574,6 +3775,9 @@ def print_banner():
           f"(band {config.premium_band_low}-{config.premium_band_high})")
     print(f"Hedge target         : ~{config.hedge_pct}% from ORIGINAL sold strike, rolls monthly on day "
           f"{config.hedge_roll_dom} (holiday-shifted back)")
+    print(f"Hedge                : sold strike +/-{config.hedge_pct}% rounded to "
+          f"{config.hedge_strike_round} (tie: further out), then +/-{config.hedge_strike_round}; "
+          f"bought BEFORE the main sell")
     print(f"Option chain timeout : 60s (own client; orders/quotes keep 12s/3s)")
     print(f"Strike/hedge retries : every {config.main_strike_retry_interval_sec:.0f}s for up to "
           f"{config.main_strike_retry_window_sec:.0f}s (main strike, entry hedge, hedge roll)")
