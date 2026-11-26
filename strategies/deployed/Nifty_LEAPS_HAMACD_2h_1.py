@@ -424,7 +424,15 @@ class Config:
                                             # strike scan) only actually runs when
                                             # _new_candle_closed() is true, so a short tick
                                             # costs nothing extra the rest of the hour
-    pnl_tick_interval: float = 0.8
+    # P&L push to the /python page (author 2026-11-26). A background loop
+    # (PnlReporter) pushes, waits pnl_tick_interval AFTER that push finishes,
+    # then pushes again, so two pushes never overlap. It replaced an
+    # APScheduler interval job that logged "report_pnl_tick ... skipped"
+    # whenever one push ran longer than the interval. The push makes one attempt with its
+    # own short timeout and no retry: the next push a second later replaces a
+    # late one, so waiting 3s + 9s for it only held the loop up.
+    pnl_tick_interval: float = 1.0
+    pnl_push_timeout: float = 2.0
 
     # PriceStream config -- not part of the plan's own literal Config
     # snippet, but PriceStream is copied byte-for-byte from the primary
@@ -1698,15 +1706,18 @@ def append_trade_log(strategy_tag: str, leg_key: str, symbol: str, quantity: int
 # PLATFORM INTEGRATION (PnL push, error push, force exit) -- identical
 # transport/conventions to every other deployed script in this project
 ###############################################################################
-def _post_json_local(env: "Environment", path: str, payload: bytes, timeout: float = 3.0):
+def _post_json_local(env: "Environment", path: str, payload: bytes, timeout: float = 3.0,
+                     retry: bool = True, log_failures: bool = True):
     """POST to the dedicated strategy_reporting subprocess over plain TCP
     loopback on STRATEGY_REPORTING_PORT (default 8766). Retries once at 3x
     the timeout. See AUTHORING_CHECKLIST.md section 3 for why this must
     never hit FLASK_PORT/openalgo.sock."""
+    # retry=False / log_failures=False: the P&L push (author 2026-11-26).
+    warn = Log.warning if log_failures else (lambda *_a, **_k: None)
     headers = {"Content-Type": "application/json"}
     base = f"http://127.0.0.1:{os.getenv('STRATEGY_REPORTING_PORT', '8766')}"
     last_exc: Optional[Exception] = None
-    for attempt_timeout in (timeout, timeout * 3):
+    for attempt_timeout in ((timeout, timeout * 3) if retry else (timeout,)):
         try:
             req = urllib.request.Request(f"{base}{path}", data=payload, method="POST", headers=headers)
             urllib.request.urlopen(req, timeout=attempt_timeout).close()
@@ -1726,12 +1737,13 @@ def _post_json_local(env: "Environment", path: str, payload: bytes, timeout: flo
                 body = exc.read().decode(errors="replace")[:300]
             except Exception:
                 pass
+            exc.oa_body = body   # quoted by report_pnl_to_platform when quiet
             last_exc = exc
-            Log.warning(f"_post_json_local POST {base}{path} (timeout={attempt_timeout}s) "
+            warn(f"_post_json_local POST {base}{path} (timeout={attempt_timeout}s) "
                         f"-> HTTP {exc.code} {exc.reason}: {body}")
         except Exception as exc:
             last_exc = exc
-            Log.warning(f"_post_json_local POST {base}{path} "
+            warn(f"_post_json_local POST {base}{path} "
                         f"(timeout={attempt_timeout}s) failed: {exc}")
     raise last_exc
 
@@ -1768,7 +1780,68 @@ def _get_json_local(env: "Environment", path: str, timeout: float = 3.0) -> dict
     raise last_exc
 
 
-def report_pnl_to_platform(env: "Environment", realized_pnl: float, open_positions: list):
+class _PnlPushHealth:
+    """Logs the first failed P&L push of a run of failures and the recovery,
+    not every failure: during a stall of the reporting process a line per
+    second would bury the log. Used only from PnlReporter's one thread."""
+
+    def __init__(self):
+        self.failures = 0
+        self.since = None   # datetime of the first failure in the current run
+
+    def ok(self):
+        if self.failures:
+            Log.info(f"P&L updates to the /python page are working again "
+                     f"({self.failures} missed since {self.since:%H:%M:%S}).")
+        self.failures = 0
+        self.since = None
+
+    def failed(self, reason: str):
+        if self.failures == 0:
+            self.since = datetime.now(IST)
+            Log.warning(f"P&L update to the /python page failed ({reason}). Trading is not affected; "
+                        f"retrying every {config.pnl_tick_interval:g}s, next message when it works again.")
+        self.failures += 1
+
+
+_PNL_PUSH_HEALTH = _PnlPushHealth()
+
+
+class PnlReporter:
+    """Pushes P&L on its own daemon thread: push, wait `interval` seconds
+    after the push finishes, push again (author 2026-11-26). Fixed delay, not
+    fixed rate, so a slow push delays the next one instead of overlapping it.
+    The trading cycle never waits on it."""
+
+    def __init__(self, push, interval: float):
+        self._push = push
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="pnl-reporter", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 0.0):
+        self._stop.set()
+        if timeout and self._thread is not None:
+            self._thread.join(timeout)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self._push()
+            except Exception:
+                Log.exception("P&L update loop error")
+            self._stop.wait(self._interval)
+
+
+def report_pnl_to_platform(env: "Environment", realized_pnl: float, open_positions: list) -> bool:
+    """One P&L push to the /python page; True when it landed. One attempt
+    with config.pnl_push_timeout and no retry (author 2026-11-26): the next
+    push supersedes this one. Failures are logged by _PNL_PUSH_HEALTH, the
+    first of a run and the recovery, never raised."""
     unrealized_pnl = sum(p.get("pnl", 0.0) for p in open_positions)
     payload = json.dumps({
         "apikey": env.api_key,
@@ -1778,9 +1851,12 @@ def report_pnl_to_platform(env: "Environment", realized_pnl: float, open_positio
     }).encode("utf-8")
     path = f"/python/api/strategy/{env.strategy_tag}/pnl"
     try:
-        _post_json_local(env, path, payload)
+        _post_json_local(env, path, payload, timeout=config.pnl_push_timeout, retry=False, log_failures=False)
     except Exception as exc:
-        Log.warning(f"report_pnl_to_platform failed: {exc}")
+        _PNL_PUSH_HEALTH.failed(f"{exc} {getattr(exc, 'oa_body', '')}".strip())
+        return False
+    _PNL_PUSH_HEALTH.ok()
+    return True
 
 
 def push_leg_error(env: "Environment", leg_key: str, pos: "LeapsPosition",
@@ -3782,11 +3858,15 @@ class StrategyEngine:
         open_positions.extend(self._leftover_rows())
         return open_positions
 
-    def report_pnl_tick(self):
+    def report_pnl_tick(self) -> bool:
+        """One P&L push, called by PnlReporter's loop (author 2026-11-26; it was
+        an APScheduler interval job). Returns whether the push landed."""
         try:
-            report_pnl_to_platform(self.env, self.state.today_realized_pnl, self._open_positions_for_pnl())
+            positions = self._open_positions_for_pnl()
         except Exception:
-            Log.exception("report_pnl_tick failed")
+            Log.exception("report_pnl_tick: building the open-position list failed")
+            return False
+        return report_pnl_to_platform(self.env, self.state.today_realized_pnl, positions)
 
     def _force_exit_all(self):
         """Force-closes the open position regardless of the strategy's own
@@ -3949,18 +4029,15 @@ def main():
         max_instances=1,
         coalesce=True,
     )
-    scheduler.add_job(
-        engine.report_pnl_tick,
-        trigger=IntervalTrigger(seconds=config.pnl_tick_interval),
-        id="report_pnl_tick",
-        max_instances=1,
-        coalesce=True,
-    )
+    # P&L is pushed by its own loop, not an APScheduler job (author 2026-11-26).
+    pnl_reporter = PnlReporter(engine.report_pnl_tick, config.pnl_tick_interval)
+    pnl_reporter.start()
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
         Log.info("Shutting down scheduler.")
         scheduler.shutdown(wait=False)
+        pnl_reporter.stop()
         price_stream.stop()
         engine._fill_executor.shutdown(wait=False)
         engine._bg_executor.shutdown(wait=False)
@@ -3968,6 +4045,7 @@ def main():
     except Exception:
         Log.exception("Scheduler stopped unexpectedly -- cleaning up before exit.")
         scheduler.shutdown(wait=False)
+        pnl_reporter.stop()
         price_stream.stop()
         engine._fill_executor.shutdown(wait=False)
         engine._bg_executor.shutdown(wait=False)

@@ -2587,3 +2587,32 @@ a two-sided market means no hedge: no new short, and a roll keeps the old hedge.
 
 Test: `test/test_oi_positional_hedge_quote_simulation.py` (the real script through
 `run_cycle` for two sessions, with the strikes nearest the target unquoted).
+
+## Live scripts: P&L push is a self-paced loop with one short attempt (2026-11-26)
+
+Applies to the four live scripts: both LEAPS strategies, OI Positional and Magical
+Line Next-Week Hedged. The other deployed scripts keep the old job.
+
+The P&L push to the /python page was an APScheduler interval job (0.8s, 1s in
+Magical Line). Every tick that found the previous push still running logged
+`Execution of job "StrategyEngine.report_pnl_tick ..." skipped: maximum number of
+running instances reached`, hundreds of lines a day, in bursts during stalls of
+the reporting process, because one push could wait 3s and then retry for 9s.
+
+- `PnlReporter`: a daemon thread pushes, waits `pnl_tick_interval` (now 1.0s)
+  after the push finishes, and pushes again. Two pushes never overlap, so the
+  skipped line cannot occur. `main()` starts it instead of the APScheduler job and
+  stops it with the price stream. The trading job (`strategy_cycle`) is unchanged.
+- The P&L push makes one attempt with `pnl_push_timeout` (2.0s), no retry:
+  `_post_json_local(..., retry=False, log_failures=False)`. Every other local call
+  (leg errors, pending actions, Force Exit) keeps its retry and its logging.
+- `_PnlPushHealth` logs the first failed push of a run ("Trading is not affected")
+  and one line when pushes work again, not one line per failure.
+- `report_pnl_tick()` and `report_pnl_to_platform()` now return whether the push
+  landed. The payload is unchanged.
+
+Tests: `test/test_pnl_reporter_live_scripts.py` (44 cases over the four scripts,
+including a simulated stall against a local HTTP server standing in for the
+reporting process). The OI two-session simulation, the LEAPS simulation and the
+Magical Line replay pass unchanged; scratch copies that push P&L from the real
+engine on every tick also pass.
