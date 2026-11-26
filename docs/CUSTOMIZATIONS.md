@@ -128,6 +128,45 @@ git push origin custom-strategies
 ```
 
 **Sync log:**
+- **2026-11-26**: 68 commits from upstream (tip `f83592a0b`, platform 2.0.3.6,
+  SDK `openalgo` 2.0.5 -> 2.4.1, `openscript` 0.9.0). Merge-base was the previous
+  upstream tip (`440dee38f`); `frontend/dist/` merged with no conflicts and is
+  byte-identical to `main`'s build. 3 real conflicts, read and resolved by hand:
+  - `broker/shoonya/mapping/transform_data.py` -- upstream (#2390) now sends
+    SL-M as SL-LMT priced off the TRIGGER (`slm_limit_from_trigger`, refusing an
+    SL-M with no trigger via `SLMOrderRefused`). Took that whole SL-M path; it
+    supersedes the fork's own SL-M fallback. The fork's MARKET rules are kept on
+    top: the quote must be two-sided (`bid>0 and ask>0`), one retry after
+    `_MPP_QUOTE_RETRY_DELAY_SEC`, and a MARKET that could not be protected is
+    refused (`RuntimeError`) instead of sent raw. Checked by hand: one-sided
+    quote then good -> LMT; two bad quotes -> refused; SL-M SELL -> SL-LMT
+    below the trigger. `test/test_slm_trigger_pricing_2390.py` passes.
+  - `sandbox/websocket_execution_engine.py` -- the fork's only change there was
+    one blank line; took upstream's feed-call queue.
+  - `.claude/skills/broker-integration/SKILL.md` -- took upstream's table rows,
+    kept the fork's fact that the shared httpx client is HTTP/1.1.
+  Auto-merged files the fork also changes (`websocket_proxy/server.py`,
+  `services/websocket_client.py`, `sandbox/execution_engine.py`,
+  `sandbox/catch_up_processor.py`, `.sample.env`, `pyproject.toml`,
+  `frontend/src/App.tsx`): the fork's delta against upstream is the same line
+  count after the merge as before it.
+  SDK 2.4.1: every SDK method the deployed scripts call still exists, and
+  `openalgo.ta` (rsi, ema, sma, wma, macd, adx, supertrend) returns
+  identical values to 2.0.5 on the same series.
+  Tests: full suite (xdist) 10682 passed, 88 failed, 26 errors; every failing
+  file re-run serially on fresh test DBs, on this branch and on a clean
+  worktree of `main`. The only failures not also on `main` are the 4
+  `test_subscribe_reads_depth_under_either_key_before_defaulting` cases (local
+  uncommitted fixture, as before) and fork-only tests that fail with or
+  without the merge: `test_leaps_hedge_roll_new_first` (its old hedge expiry,
+  24-Nov, is now in the past) and
+  `test_oi_weekly_monthly_simulation::test_monthly_expiry_rolls_to_next_month_when_20_days_or_fewer_remain`
+  (fails on the old SDK too). Strategy simulations unchanged (OI 45/45, OI
+  two-session 13/13, LEAPS 72/72, Magical Line 20/20). `npm ci && npm run
+  build` passes. The gthread suite needs Linux and was not run here.
+  On Windows, one xdist worker hung in a kernel file read inside
+  `test_gthread_foundation_runtime.py` (the test passes alone in 13s); killing
+  its launcher let the run finish.
 - **2026-11-14**: 411 commits from upstream. Merge-base was the previous
   upstream tip (`e78f2edee`), so ancestry was correct and `frontend/dist/`
   merged with **no** conflicts (taken as `main`'s copy, verified identical).
