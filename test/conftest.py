@@ -52,6 +52,11 @@ os.environ["LATENCY_DATABASE_URL"] = "sqlite:///db/latency-test.db"
 # file to its last 1000 lines on startup, so a test run could evict real errors.
 os.environ["LOG_DIR"] = "log/test"
 
+# The agent's own key goes to an owner-only file beside the test database,
+# never into the developer's Windows Credential Manager or macOS Keychain.
+os.environ["AGENT_VAULT_STORE"] = "file"
+os.environ.pop("AGENT_VAULT_DIR", None)
+
 # utils.broker_keys reads the .env file itself to learn which broker .env sets
 # (os.environ holds whichever broker was logged in last). Point it at a file
 # that does not exist, so no test reads the operator's broker keys and every
@@ -63,6 +68,25 @@ import utils.broker_keys as _broker_keys  # noqa: E402
 
 _broker_keys.env_file_path = lambda: Path(__file__).resolve().parent / "__no_env_file_for_tests__"
 _broker_keys._STARTUP_VALUES = dict.fromkeys(_broker_keys.ENV_VARS.values())
+
+
+@pytest.fixture(autouse=True)
+def _device_settings_read_afresh():
+    """No test reads the device sign-in settings another test stored or cached.
+
+    They are cached per process (utils/device_auth/settings.py), and a test's
+    database is a file of its own, so a copy left by one test would answer the
+    next one's read. Only when a test has imported the module.
+    """
+    import sys
+
+    module = sys.modules.get("utils.device_auth.settings")
+    if module is not None:
+        module._reset_for_tests()
+    yield
+    module = sys.modules.get("utils.device_auth.settings")
+    if module is not None:
+        module._reset_for_tests()
 
 
 @pytest.fixture(autouse=True)

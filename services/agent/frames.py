@@ -70,6 +70,12 @@ SSE_HEADERS: Mapping[str, str] = MappingProxyType(
     }
 )
 
+#: ``Usage.billing`` for a turn an engine (the operator's own coding-agent
+#: CLI) ran: it came out of that CLI's own sign-in, so ``cost_usd`` is None.
+BILLING_ENGINE = "engine"
+#: :attr:`Compaction.by` when an engine condensed its own session.
+COMPACTED_BY_ENGINE = "engine"
+
 
 class DoneReason(StrEnum):
     """Why a run ended.
@@ -335,6 +341,61 @@ class Confirm(Frame):
 
 
 @dataclass(frozen=True, slots=True)
+class EngineRequest(Frame):
+    """An engine turn asks the trader to approve one call. The stream stays open.
+
+    Unlike :class:`Confirm`, the turn is still running: the engine waits on the
+    call until the trader answers through ``POST /chat/<run_id>/requests/<request_id>``,
+    the request expires, or the turn ends, and an :class:`EngineRequestResolved`
+    follows.
+
+    Attributes:
+        run_id: The engine turn.
+        request_id: What the answer names.
+        kind: ``order`` or ``connector``.
+        tool: The bare tool name, ``place_order`` or ``request_mcp_action``.
+        server: The connector key for ``connector``, None for ``order``.
+        args: The arguments as the card shows them: redacted for an order, and
+            for a connector exactly as they would be sent.
+        summary: One plain sentence saying what approving does.
+        missing: Arguments the call lacks; Approve stays disabled while any is named.
+        expires_at: Epoch seconds after which the request is denied.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "engine_request"
+
+    run_id: str
+    request_id: str
+    kind: str
+    tool: str
+    server: str | None
+    args: dict[str, Any]
+    summary: str
+    missing: list[str]
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class EngineRequestResolved(Frame):
+    """How an :class:`EngineRequest` ended.
+
+    Attributes:
+        run_id: The engine turn.
+        request_id: The request answered.
+        decision: ``allow`` or ``deny``.
+        source: ``user``, ``timeout``, ``disconnect`` or ``turn_end``. Every
+            source but ``user`` is a deny.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "engine_request_resolved"
+
+    run_id: str
+    request_id: str
+    decision: str
+    source: str
+
+
+@dataclass(frozen=True, slots=True)
 class Notice(Frame):
     """An out-of-band message about the run rather than from the model.
 
@@ -368,13 +429,16 @@ class Usage(Frame):
         cost_usd: Computed locally from LiteLLM's price table, or None when the
             model is absent from it. Showing tokens and admitting the price is
             unknown beats inventing a number. Always None when `billing` is
-            `subscription`: those tokens came out of a plan and have no
-            per-token price, so any figure here would be a false one.
+            `subscription` or `engine`: those tokens came out of a plan or the
+            engine's own sign-in and have no per-token price, so any figure
+            here would be a false one.
         billing: `metered` when the turn is billed per token, `subscription`
-            when it came out of a ChatGPT plan. The two are not distinguishable
-            from `model` alone: eight of the ten subscription models share a
-            bare name with an `openai` one, and a client rendering `$0.00` for a
-            plan turn would be saying it was free. A client that does not know
+            when it came out of a ChatGPT plan, `engine` when an engine CLI ran
+            it on its own sign-in (:data:`BILLING_ENGINE`). The first two are
+            not distinguishable from `model` alone: eight of the ten
+            subscription models share a bare name with an `openai` one, and a
+            client rendering `$0.00` for a plan turn would be saying it was
+            free. A client that does not know
             this field renders tokens and no cost, which is already correct.
         model: The model id the provider billed, as the provider reported it.
         ttft_ms: Milliseconds from the start of the run to its first token.
@@ -391,6 +455,65 @@ class Usage(Frame):
     billing: str = "metered"
     model: str | None = None
     ttft_ms: float | None = None
+    #: Tokens the turn's last model call read and wrote: how much of the
+    #: model's context the conversation fills. None when no call reported any.
+    context_tokens: int | None = None
+    #: The model's input window from the catalog, or None when it is unknown.
+    context_window: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Compaction(Frame):
+    """Earlier turns of the conversation were condensed into a summary.
+
+    Attributes:
+        by: ``auto`` or ``manual`` for OpenAlgo's own summary,
+            :data:`COMPACTED_BY_ENGINE` when an engine condensed its own session
+            during the turn.
+        message_id: The stored ``compaction`` row of OpenAlgo's summary, which
+            the chat shows before the question it answers.
+        summary: That row's text.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "compaction"
+
+    by: str
+    message_id: int | str = ""
+    summary: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Steered(Frame):
+    """The engine took in a message the trader sent while it answered.
+
+    What came before it is the answer so far; what follows answers with the
+    message in mind. The chat shows the message between the two.
+
+    Attributes:
+        content: The message as the trader wrote it.
+        message_id: Its stored ``user`` row, once the turn's recorder stored it.
+        answer_id: The stored ``assistant`` row of the answer before it, or
+            empty when there was none.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "steered"
+
+    content: str
+    message_id: int | str = ""
+    answer_id: int | str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class QuickModel(Frame):
+    """The provider's quick model answers this message, not the model chosen.
+
+    Attributes:
+        model: The quick model's name, as the picker shows it.
+    """
+
+    FRAME_TYPE: ClassVar[str] = "quick_model"
+
+    model: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,8 +564,13 @@ FRAME_CLASSES: Mapping[str, type[Frame]] = MappingProxyType(
         Viz.FRAME_TYPE: Viz,
         ChartCommand.FRAME_TYPE: ChartCommand,
         Confirm.FRAME_TYPE: Confirm,
+        EngineRequest.FRAME_TYPE: EngineRequest,
+        EngineRequestResolved.FRAME_TYPE: EngineRequestResolved,
         Notice.FRAME_TYPE: Notice,
         Usage.FRAME_TYPE: Usage,
+        Compaction.FRAME_TYPE: Compaction,
+        Steered.FRAME_TYPE: Steered,
+        QuickModel.FRAME_TYPE: QuickModel,
         Error.FRAME_TYPE: Error,
         Done.FRAME_TYPE: Done,
     }

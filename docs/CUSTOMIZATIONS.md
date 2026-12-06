@@ -128,6 +128,65 @@ git push origin custom-strategies
 ```
 
 **Sync log:**
+- **2026-12-06**: 76 commits from upstream (tip `4e766cb36`, platform 2.0.4.0,
+  SDK `openalgo` unchanged at 2.4.1; LiteLLM 1.112.2, new `keyring`, filelock
+  constraint 4.3.0; agent engines, device sign-in, Zerodha/Kotak/Angel/Fyers
+  fixes). `frontend/dist/` merged with no conflicts and is identical to `main`'s.
+  One real conflict, `websocket_proxy/server.py`: upstream (#2526, device
+  sign-in) moved the "evict stale / create or reuse adapter" block out of
+  `authenticate_client` into `_attach_adapter(client_id, user_id, broker_name)
+  -> bool`, which both the API-key and the device sign-in call. Upstream changed
+  nothing inside the block (checked line by line against the merge-base, with
+  `return` read as `return False`), so `_attach_adapter` now holds the fork's
+  version of it: the per-user `_adapter_locks` lock, `_run_blocking` around every
+  `initialize()`/`connect()`, and the `[ADAPTER-LOCK]` log lines, with each of its
+  11 error `return`s turned into `return False` and `return True` at the end.
+  Before the test fix below, the fork's delta on the file was the same as before the merge (632 added, 201
+  removed). Every other file both sides changed (`app.py`,
+  `blueprints/python_strategy.py`, `services/option_chain_service.py`,
+  `.sample.env`, `.gitignore`, `pyproject.toml`, `utils/db_sessions.py`,
+  `frontend/src/App.tsx`, `PythonStrategyIndex.tsx`,
+  `scripts/gthread_sleep_reviewed.txt`, `test/test_gthread_foundation_runtime.py`)
+  keeps exactly the fork's earlier added/removed line counts. `npm ci && npm run
+  build` passes. Upstream's `pyproject.toml` now also collects `strategies/test`.
+  `uv` is not installed on this Windows PC; it was installed into the venv for
+  `uv sync`, which removes `pytest-xdist` (not in the lock) -- reinstall it to
+  run in parallel. A parallel run failed on "Different tests were collected
+  between workers" (around `test_auth_resume.py`, which shares one temp
+  database): run the suite in parallel with `--ignore` on that file and run it
+  alone (5 passed). Result: 13,970 passed, 146 failed, 12 errors in 39 minutes.
+  Every failing file was rerun alone on the merge and on a clean `main`
+  worktree:
+  - **Merge breakage, fixed:** upstream's new websocket tests build the proxy
+    with `WebSocketProxy.__new__` and skip `__init__`, so the fork-only state
+    (`_adapter_locks`, `subscription_first_held_at`, `_stale_bypass_attempts`,
+    `_last_stale_symbol_warn`, `_last_stale_symbol_check`,
+    `_stale_check_interval`, `_stale_tick_warn_seconds`) was missing and
+    `test_websocket_device_auth`, `test_websocket_device_lifetime` and
+    `test_device_auth_daily_logout` failed or hung. `WebSocketProxy` now has a
+    class-level `_FORK_STATE_DEFAULTS` table and a `__getattr__` that creates
+    such an attribute on first use; it runs only when a normal lookup fails,
+    so a proxy built by `__init__` is unaffected. Those files now pass (49, 30,
+    10), and `test_websocket_unsubscribe_contract.py` passes 62 of 62 without
+    the local-only fixture edit.
+  - **Same failures on `main` (upstream, not the fork):** apilog_strips_api_key
+    (2), device_auth_tokens (1), flow_custom_legs (3),
+    historify_custom_timeframes (2), installer_failure_routing (2),
+    installer_worker_and_memory (36), mstock (4),
+    pending_order_execution_service (1), rate_limits_mock (3 errors),
+    rupeezy_broker (1), telegram_bot (1), telegram_charts (1),
+    telegram_startup (1), tradesmart_rate_limiter (7).
+  - **Pass when run alone (parallel-run noise on shared files):** agent_engines,
+    broker_keys, password_reset_grants, shoonya_master_contract_guard,
+    fyers_history_chunks, gthread_memory_streaming, strategy_module_signals.
+  - **`test_device_auth_settings.py::test_no_code_reads_the_four_old_keys`
+    hangs on this PC only:** upstream's `frontend/package.json` depends on
+    `"openalgo": "file:.."`, so `npm ci` makes `frontend/node_modules/openalgo`
+    a junction back to the repo root, and the test's `ROOT.rglob("*.py")`
+    follows it round and round. With the junction removed the file passes (47
+    in 13s); the junction was put back afterwards. Not a code fault.
+  - `strategies/test`: 286 passed, 1 failed, the known
+    `test_monthly_expiry_rolls_to_next_month_when_20_days_or_fewer_remain`.
 - **2026-11-26**: 68 commits from upstream (tip `f83592a0b`, platform 2.0.3.6,
   SDK `openalgo` 2.0.5 -> 2.4.1, `openscript` 0.9.0). Merge-base was the previous
   upstream tip (`440dee38f`); `frontend/dist/` merged with no conflicts and is

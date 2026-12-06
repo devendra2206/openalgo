@@ -81,6 +81,15 @@ open `scoped_session`s. Those are thread-local, so the Flask
 ones this thread opened. It calls `remove_all_scoped_sessions()` in its own
 `finally` for exactly the reason `utils/db_sessions.py` exists.
 
+Engine turns
+------------
+
+An engine turn crosses the same way. :func:`_pump` takes a `start` callable
+that starts the producer thread and a `cancel` callable, so the agno run and
+an engine CLI's `engine-<kind>-out` thread share the green half: heartbeats,
+the burst yield, the server-stopping end and the cancel on a dropped
+connection.
+
 None of this can be reproduced on the dev server: `uv run app.py` patches
 nothing, so every primitive here behaves correctly whatever it is made of.
 """
@@ -88,13 +97,13 @@ nothing, so every primitive here behaves correctly whatever it is made of.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from services.agent import chatgpt_oauth
-from services.agent.catalog import estimate_cost
-from services.agent.error_messages import trader_message
+from services.agent.catalog import estimate_cost, get_model_meta
+from services.agent.error_messages import plan_error_sentence, trader_message
 from services.agent.frames import (
     Confirm,
     Done,
@@ -112,9 +121,13 @@ from services.agent.frames import (
     sse,
 )
 from services.agent.safety.audit import redact
+from services.agent.tools.mcp import MCP_ACTION_TOOL, approval_arguments
 from utils import real_threading, runtime, stream_registry
 from utils.db_sessions import remove_all_scoped_sessions
 from utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from services.agent.engines.run import EngineRun
 
 logger = get_logger(__name__)
 
@@ -236,6 +249,33 @@ _INPUT_ERROR_NAMES: frozenset[str] = frozenset(
     {"InputCheckError", "LookupError", "OutputCheckError", "ValueError"}
 )
 
+_CONFIG_ERROR_NAMES: frozenset[str] = frozenset({"ChatGptOAuthError", "ChatGptPlanRequestError"})
+
+# agno 3.0.5 names a failure on its RunError event by the exception's `.type`
+# slug when it has one, and by its class name otherwise
+# (agno/utils/events.py error_type_of). LiteLLM and agno set these slugs on
+# their own exceptions (litellm/exceptions.py, agno/exceptions.py), so a
+# LiteLLM RateLimitError arrives as "throttling_error".
+_ERROR_SLUG_NAMES: dict[str, str] = {
+    "throttling_error": "RateLimitError",
+    "internal_server_error": "InternalServerError",
+    "invalid_request_error": "BadRequestError",
+    "model_provider_error": "ModelProviderError",
+    "model_authentication_error": "ModelAuthenticationError",
+    "remote_server_unavailable_error": "RemoteServerUnavailableError",
+    "agent_run_error": "AgentRunException",
+    "input_check_error": "InputCheckError",
+    "output_check_error": "OutputCheckError",
+}
+
+
+def _names_for_error_type(error_type: str) -> list[str]:
+    """The names a RunError event's `error_type` stands for, the slug's class name included."""
+    names = [error_type]
+    if error_type in _ERROR_SLUG_NAMES:
+        names.append(_ERROR_SLUG_NAMES[error_type])
+    return names
+
 
 def _kind_for_name(*names: str) -> str:
     """Classify a failure from the names of the exception classes involved.
@@ -251,6 +291,8 @@ def _kind_for_name(*names: str) -> str:
         most likely a bug in this module rather than the provider's fault.
     """
     for name in names:
+        if name in _CONFIG_ERROR_NAMES:
+            return ErrorKind.CONFIG
         if name in _PROVIDER_ERROR_NAMES:
             return ErrorKind.PROVIDER
         if name in _TOOL_ERROR_NAMES:
@@ -442,6 +484,19 @@ def _close_voice_approval(run_id: Any) -> None:
 _cost_lookup_warned = False
 
 
+def _context_window(model: str | None) -> int | None:
+    """The model's input window from the catalog, or None when it does not know it."""
+    if not model:
+        return None
+    try:
+        meta = get_model_meta(model)
+    except Exception:
+        logger.exception("Could not read the context window of %s", model)
+        return None
+    window = meta.max_input_tokens if meta is not None else None
+    return window if isinstance(window, int) and window > 0 else None
+
+
 def _estimate_cost_usd(model: str | None, totals: _Totals) -> float | None:
     """Price a turn from LiteLLM's own table, or report that it cannot be.
 
@@ -557,6 +612,8 @@ class EventTranslator:
         self._done_emitted = False
 
         self._totals = _Totals()
+        self._context_tokens: int | None = None
+        self._context_window = _context_window(model)
         self._last_usage: tuple[Any, ...] | None = None
         self._ttft_ms: float | None = None
         self._provider_ttft_ms: float | None = None
@@ -651,7 +708,11 @@ class EventTranslator:
         kind = _kind_for_name(*(cls.__name__ for cls in type(exc).__mro__))
         provider, status = _provider_status(exc)
         message = _message_for_trader(
-            kind, _exception_names(exc), exc, provider=provider, status=status
+            kind,
+            _exception_names(exc),
+            exc,
+            provider=self._plan_provider() or provider,
+            status=status,
         )
         return [
             Error(message=message, kind=kind),
@@ -891,6 +952,7 @@ class EventTranslator:
             self._totals.cached_tokens,
             self._totals.reasoning_tokens,
             self._model,
+            self._context_tokens,
         )
         if snapshot == self._last_usage:
             return []
@@ -917,6 +979,8 @@ class EventTranslator:
                 billing=billing,
                 model=self._model,
                 ttft_ms=self._ttft(),
+                context_tokens=self._context_tokens,
+                context_window=self._context_window,
             )
         ]
 
@@ -935,6 +999,8 @@ class EventTranslator:
             reasoning_tokens=_int_or_zero(getattr(event, "reasoning_tokens", 0)),
         )
         self._totals.add(call)
+        if call.input_tokens:
+            self._context_tokens = call.input_tokens + call.output_tokens
         self._note_provider_ttft(getattr(event, "time_to_first_token", None))
         return self._usage_frame(getattr(event, "model", None))
 
@@ -972,10 +1038,24 @@ class EventTranslator:
         class knows, and :meth:`finalise` writes `done(incomplete)` when it
         ends, which keeps "how did this turn end" answered by exactly one place.
         """
-        error_type = str(getattr(event, "error_type", "") or "")
-        kind = _kind_for_name(error_type)
-        message = _message_for_trader(kind, [error_type], getattr(event, "content", None))
+        names = _names_for_error_type(str(getattr(event, "error_type", "") or ""))
+        kind = _kind_for_name(*names)
+        content = getattr(event, "content", None)
+        plan = self._plan_provider()
+        if (
+            plan is not None
+            and kind == ErrorKind.INTERNAL
+            and plan_error_sentence(_message_for_wire(content)) is not None
+        ):
+            kind = ErrorKind.PROVIDER
+        message = _message_for_trader(kind, names, content, provider=plan)
         return [Error(message=message, kind=kind)]
+
+    def _plan_provider(self) -> str | None:
+        """``chatgpt`` when this turn runs on a ChatGPT plan, whose calls report ``openai``."""
+        if chatgpt_oauth.is_subscription_model(self._resolved_model):
+            return chatgpt_oauth.PROVIDER_ID
+        return None
 
     def _on_run_cancelled(self, event: Any) -> list[Frame]:
         """End a run that was cancelled, by the client or by an operator."""
@@ -1084,7 +1164,8 @@ def _requirement_payloads(event: Any) -> list[dict[str, Any]]:
     Returns:
         One dict per pending decision, with the tool name and the arguments the
         operator is being asked to approve. Arguments are redacted, because
-        this is model-supplied text on its way to a browser.
+        this is model-supplied text on its way to a browser, except for a
+        connector call, whose card shows exactly what would be sent.
     """
     payloads: list[dict[str, Any]] = []
 
@@ -1092,16 +1173,7 @@ def _requirement_payloads(event: Any) -> list[dict[str, Any]]:
         execution = getattr(requirement, "tool_execution", None)
         if execution is None:
             continue
-        payloads.append(
-            {
-                "id": str(getattr(requirement, "id", "") or ""),
-                "tool_call_id": str(getattr(execution, "tool_call_id", "") or ""),
-                "tool_name": str(getattr(execution, "tool_name", "") or ""),
-                "args": _safe_args(getattr(execution, "tool_args", None)),
-                "missing": _missing_args(execution),
-                "kind": _requirement_kind(execution),
-            }
-        )
+        payloads.append(_requirement_payload(str(getattr(requirement, "id", "") or ""), execution))
 
     if payloads:
         return payloads
@@ -1109,17 +1181,36 @@ def _requirement_payloads(event: Any) -> list[dict[str, Any]]:
     for execution in getattr(event, "tools", None) or ():
         if not getattr(execution, "is_paused", False):
             continue
-        payloads.append(
-            {
-                "id": "",
-                "tool_call_id": str(getattr(execution, "tool_call_id", "") or ""),
-                "tool_name": str(getattr(execution, "tool_name", "") or ""),
-                "args": _safe_args(getattr(execution, "tool_args", None)),
-                "missing": _missing_args(execution),
-                "kind": _requirement_kind(execution),
-            }
-        )
+        payloads.append(_requirement_payload("", execution))
     return payloads
+
+
+def _requirement_payload(requirement_id: str, execution: Any) -> dict[str, Any]:
+    """One pending decision for the confirm frame."""
+    name = str(getattr(execution, "tool_name", "") or "")
+    args, unshown = _display_args(name, execution)
+    missing = _missing_args(execution)
+    return {
+        "id": requirement_id,
+        "tool_call_id": str(getattr(execution, "tool_call_id", "") or ""),
+        "tool_name": name,
+        "args": args,
+        "missing": missing + [field for field in unshown if field not in missing],
+        "kind": _requirement_kind(execution),
+    }
+
+
+def _display_args(name: str, execution: Any) -> tuple[dict[str, Any], list[str]]:
+    """A paused call's arguments for the card, and the fields that cannot be sent.
+
+    A connector call (``request_mcp_action``) is shown exactly as it would be
+    sent, so the trader approves what leaves the machine; anything else is
+    redacted and bounded.
+    """
+    raw = getattr(execution, "tool_args", None)
+    if name == MCP_ACTION_TOOL:
+        return approval_arguments(raw)
+    return _safe_args(raw), []
 
 
 def _requirement_kind(execution: Any) -> str:
@@ -1183,12 +1274,13 @@ class _RunHandle:
     taking one for.
     """
 
-    __slots__ = ("finished", "run_id", "session_id")
+    __slots__ = ("client_gone", "finished", "run_id", "session_id")
 
     def __init__(self) -> None:
         self.run_id: str = ""
         self.session_id: str = ""
         self.finished: bool = False
+        self.client_gone: bool = False
 
     def observe(self, event: Any) -> None:
         """Learn the run and session ids from an event, as early as possible.
@@ -1410,24 +1502,33 @@ def _ending_message(deadline: float | None) -> str | None:
     return None
 
 
+#: Starts a turn's producer: given the pump's real queue, its real stop event
+#: and its handle, it starts the real thread that fills the queue and returns
+#: that thread, or None when nothing could start (the queue then holds the
+#: frames that say so).
+StartTurn = Callable[[Any, Any, _RunHandle], Any]
+
+#: Asks a turn to stop. Called on the green side; it must not block.
+CancelTurn = Callable[[_RunHandle], None]
+
+
 def _pump(
-    agent: Any,
-    make_iterator: Callable[[], Iterator[Any]],
-    translator: EventTranslator,
+    start: StartTurn,
+    cancel: CancelTurn,
     *,
-    label: str,
+    max_seconds: float | None,
 ) -> Iterator[str]:
-    """Run an agno stream on a real thread and yield SSE text from the hub.
+    """Run a turn's producer on a real thread and yield SSE text from the hub.
 
     This generator is the green half of the crossing. It never blocks on the
     queue and never waits on anything the producer holds.
 
     Args:
-        agent: The agno agent, needed only to cancel the run.
-        make_iterator: Builds the agno event iterator. Called on the producer
-            thread.
-        translator: The per-run translator.
-        label: Short name for the thread, for a stack dump to be readable.
+        start: Starts the producer thread; called once, on the first read.
+        cancel: Stops the turn when the client leaves or the stream is cut
+            short before the turn finished.
+        max_seconds: How long the turn may run before the stream cuts it
+            short, or None for no limit here.
 
     Yields:
         SSE text: `data:` frames, and `:` heartbeat comments while quiet.
@@ -1435,15 +1536,9 @@ def _pump(
     queue = real_threading.Queue(maxsize=QUEUE_MAXSIZE)
     stop = real_threading.Event()
     handle = _RunHandle()
-    deadline = time.monotonic() + MAX_TURN_SECONDS if runtime.gthread_active() else None
+    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
 
-    thread = real_threading.Thread(
-        target=_producer,
-        args=(agent, make_iterator, translator, queue, stop, handle),
-        name=f"agent-{label}",
-        daemon=True,
-    )
-    thread.start()
+    thread = start(queue, stop, handle)
 
     client_gone = False
     cut_short = False
@@ -1470,7 +1565,7 @@ def _pump(
             # Read liveness first. If the thread is already gone and the queue
             # then reads empty, nothing further can arrive; the other order
             # would let the sentinel land in the gap and be dropped.
-            alive = thread.is_alive()
+            alive = thread is not None and thread.is_alive()
             try:
                 item = queue.get_nowait()
             except real_threading.Empty:
@@ -1502,14 +1597,15 @@ def _pump(
         raise
     finally:
         stop.set()
+        handle.client_gone = client_gone
         if (client_gone or cut_short) and not handle.finished:
             logger.info(
                 "Agent stream %s; cancelling run %s",
                 "client disconnected" if client_gone else "reached its end",
                 handle.run_id or "unknown",
             )
-            request_cancel(agent, handle.run_id)
-        if not real_threading.join(thread, timeout=JOIN_TIMEOUT_SECONDS):
+            cancel(handle)
+        if thread is not None and not real_threading.join(thread, timeout=JOIN_TIMEOUT_SECONDS):
             # Daemon, so it cannot hold the process open, and it drops its work
             # the moment it looks at the stop event. Worth a line because a
             # thread outliving its stream is how a worker slowly fills up.
@@ -1518,6 +1614,44 @@ def _pump(
                 handle.run_id or "unknown",
                 JOIN_TIMEOUT_SECONDS,
             )
+
+
+def _pump_agent(
+    agent: Any,
+    make_iterator: Callable[[], Iterator[Any]],
+    translator: EventTranslator,
+    *,
+    label: str,
+) -> Iterator[str]:
+    """Run an agno stream through :func:`_pump`.
+
+    Args:
+        agent: The agno agent, needed only to cancel the run.
+        make_iterator: Builds the agno event iterator. Called on the producer
+            thread.
+        translator: The per-run translator.
+        label: Short name for the thread, for a stack dump to be readable.
+
+    Yields:
+        SSE text, as :func:`_pump` does.
+    """
+
+    def start(queue: Any, stop: Any, handle: _RunHandle) -> Any:
+        thread = real_threading.Thread(
+            target=_producer,
+            args=(agent, make_iterator, translator, queue, stop, handle),
+            name=f"agent-{label}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def cancel(handle: _RunHandle) -> None:
+        request_cancel(agent, handle.run_id)
+
+    yield from _pump(
+        start, cancel, max_seconds=MAX_TURN_SECONDS if runtime.gthread_active() else None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1575,7 +1709,7 @@ def stream_run(
             **run_kwargs,
         )
 
-    return _pump(agent, _start, translator, label="run")
+    return _pump_agent(agent, _start, translator, label="run")
 
 
 def stream_continue(
@@ -1658,7 +1792,31 @@ def stream_continue(
             **continue_kwargs,
         )
 
-    return _pump(agent, _start, translator, label="continue")
+    return _pump_agent(agent, _start, translator, label="continue")
+
+
+def stream_engine_turn(run: EngineRun) -> Generator[str, None, None]:
+    """Stream one claimed engine turn as SSE text.
+
+    The run's own ``engine-<kind>-out`` thread is the producer, and it enforces
+    the engine turn cap in every runtime, so the pump sets none. Heartbeats,
+    the burst yield and the server-stopping end apply as for an agno turn.
+
+    Args:
+        run: From ``services.agent.engines.run.claim_turn``. Started on the
+            first read; a stream that is never read leaves the run unstarted,
+            for ``run.abandon`` to release.
+
+    Yields:
+        SSE text: ``start``, ``token``, ``reasoning``, ``tool_start``,
+        ``tool_end``, ``viz``, ``engine_request``, ``engine_request_resolved``,
+        ``usage``, ``error`` and ``done`` frames, and heartbeat comments.
+    """
+
+    def cancel(handle: _RunHandle) -> None:
+        run.cancel(page_left=handle.client_gone)
+
+    yield from _pump(run.start, cancel, max_seconds=None)
 
 
 def _resolve_requirements(
@@ -1737,5 +1895,6 @@ __all__ = [
     "EventTranslator",
     "request_cancel",
     "stream_continue",
+    "stream_engine_turn",
     "stream_run",
 ]

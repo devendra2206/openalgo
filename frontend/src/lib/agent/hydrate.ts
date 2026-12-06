@@ -16,6 +16,8 @@
  * | `{type: 'viz', kind, spec, title, source}` | one entry of `viz` |
  * | `{type: 'usage', ...}` | `usage` |
  * | `{type: 'confirm', run_id, session_id, requirements}` | `pending` |
+ * | `{type: 'engine_request', ...}` | one entry of `engineRequests`, never live again |
+ * | `{type: 'engine_request_resolved', ...}` | the outcome of that entry |
  *
  * **Usage lives in that sidecar and nowhere else**, which is the whole reason
  * this file exists: read the row without unpacking it and a reloaded turn shows
@@ -43,14 +45,23 @@
  *   a conversation the operator wanted to re-read.
  */
 
-import type { ChatMessage, MessageNotice, NoticeLevel, ToolCall, UsageBilling } from '@/api/agent'
+import type {
+  ChatMessage,
+  CompactionBy,
+  MessageNotice,
+  NoticeLevel,
+  ToolCall,
+  UsageBilling,
+} from '@/api/agent'
 import type { AgentAttachmentMeta } from './attachments'
+import { type AgentEngineRequest, readEngineRequest, withResolution } from './engineRequests'
 import {
+  type AgentCompaction,
   type AgentMessage,
   type AgentNotice,
   type AgentPendingConfirm,
-  type AgentRole,
   type AgentUsage,
+  compactionMessage,
   createAgentMessage,
 } from './useAgentStream'
 import { type AgentVizItem, OPENUI_VIZ, openUiSpec } from './viz'
@@ -89,7 +100,7 @@ function toLevel(value: unknown): NoticeLevel {
 /**
  * Which billing path a stored turn took, when the row records one.
  *
- * Read strictly against the two known values rather than passed through, so a
+ * Read strictly against the known values rather than passed through, so a
  * row carrying anything else falls back to unknown and the badge says what it
  * always said. Guessing `subscription` from an unrecognised value would tell an
  * operator a turn was covered by a plan when nobody said it was.
@@ -98,7 +109,7 @@ function toLevel(value: unknown): NoticeLevel {
  * @returns The billing path, or undefined when the row predates the field.
  */
 function toBilling(value: unknown): UsageBilling | undefined {
-  return value === 'subscription' || value === 'metered' ? value : undefined
+  return value === 'subscription' || value === 'metered' || value === 'engine' ? value : undefined
 }
 
 /**
@@ -131,7 +142,29 @@ function toUsage(entry: Extract<MessageNotice, { type: 'usage' }>): AgentUsage {
     // Omitted rather than set to undefined when the row has none, so an older
     // message hydrates to exactly the object shape it did before this existed.
     ...(billing ? { billing } : {}),
+    ...contextOf(entry),
   }
+}
+
+/** The context reading of a usage entry, or nothing for a row stored without one. */
+function contextOf(
+  entry: Pick<AgentUsage, 'context_tokens' | 'context_window'>
+): Pick<AgentUsage, 'context_tokens' | 'context_window'> {
+  const tokens = toMeasure(entry.context_tokens)
+  if (tokens === null) return {}
+  return { context_tokens: tokens, context_window: toMeasure(entry.context_window) }
+}
+
+const COMPACTED_BY: readonly CompactionBy[] = ['auto', 'manual', 'engine']
+
+function toCompactedBy(value: unknown): CompactionBy {
+  return COMPACTED_BY.find((by) => by === value) ?? 'auto'
+}
+
+/** A stored `compaction` row: OpenAlgo's summary of the turns before it. */
+function hydrateCompaction(row: ChatMessage): AgentMessage {
+  const meta = (row.notices ?? []).find((entry) => entry?.type === 'compaction')
+  return compactionMessage(row.id, toCompactedBy(meta?.by), toText(row.content))
 }
 
 /**
@@ -169,10 +202,11 @@ function toTools(stored: ChatMessage['tools']): ToolCall[] {
  * @returns The message, in the same shape the live stream produces.
  */
 function hydrateMessage(row: ChatMessage, isLast: boolean): AgentMessage {
+  if (row.role === 'compaction') return hydrateCompaction(row)
   // 'system' and 'tool' are in the column's vocabulary but nothing writes them
   // today. Rendering an unexpected role as an assistant turn shows its content;
   // dropping it would lose the row without saying so.
-  const role: AgentRole = row.role === 'user' ? 'user' : 'assistant'
+  const role = row.role === 'user' ? 'user' : 'assistant'
 
   const content = toText(row.content)
   const notices: AgentNotice[] = []
@@ -181,6 +215,9 @@ function hydrateMessage(row: ChatMessage, isLast: boolean): AgentMessage {
   let markup = ''
   let usage: AgentUsage | null = null
   let pending: AgentPendingConfirm | null = null
+  let engineRequests: AgentEngineRequest[] = []
+  let compaction: AgentCompaction | null = null
+  let quickModel: string | null = null
 
   for (const entry of row.notices ?? []) {
     if (!entry) continue
@@ -238,6 +275,23 @@ function hydrateMessage(row: ChatMessage, isLast: boolean): AgentMessage {
             }
           : null
         break
+      case 'engine_request':
+        engineRequests.push({
+          request: readEngineRequest(entry),
+          outcome: { status: 'ended' },
+          at: content.length,
+          vizBefore: viz.length,
+        })
+        break
+      case 'engine_request_resolved':
+        engineRequests = withResolution(engineRequests, entry)
+        break
+      case 'compaction':
+        compaction = { by: toCompactedBy(entry.by), summary: '' }
+        break
+      case 'quick_model':
+        quickModel = toText(entry.model) || null
+        break
     }
   }
 
@@ -263,6 +317,9 @@ function hydrateMessage(row: ChatMessage, isLast: boolean): AgentMessage {
     viz,
     usage,
     pending,
+    engineRequests,
+    compaction,
+    quickModel,
     streaming: false,
     runId: pending?.runId ?? null,
     sessionId: pending?.sessionId ?? null,

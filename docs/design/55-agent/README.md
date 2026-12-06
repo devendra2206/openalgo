@@ -38,6 +38,7 @@ services/agent/
   chatgpt_oauth.py      device flow, token custody, billing verdict
   chatgpt_models.py     plan models LiteLLM's registry does not list
   litellm_tool_args.py  restores parallel tool-call arguments LiteLLM drops
+  litellm_tokenizers.py LF copies of LiteLLM's tiktoken files (its Windows wheel is CRLF)
   tool_guard.py         agent-wide hook: a refused argument set -> a correction
   builder.py            Agent construction + the tool factory
   stream.py             real-thread bridge; agno events -> frames
@@ -66,7 +67,7 @@ services/agent/
     market.py account.py orders.py symbols.py options.py instrument.py
     live.py indicators.py chart.py viz.py option_viz.py openui.py
     websearch.py strategy_gen.py flow_gen.py openscript_gen.py
-    skills.py mcp.py
+    skills.py mcp.py sdk_guide.py
 
 services/openscript_store.py  the one OpenScript write path, shared with /trading
 database/agent_db.py    schema + store
@@ -152,25 +153,45 @@ the provider key, which covers two accounts with the same provider.
 | --- | --- | --- |
 | `id` | Integer | pk |
 | `name` | String(200) | unique, indexed. `provider:{provider_kind}` or `model:{id}` |
-| `ciphertext` | Text | Fernet |
+| `ciphertext` | Text | sealed: `v1:<key id>:<nonce and ciphertext>` |
 | `fingerprint` | String(80) | display-safe, never the value |
 | `last_used_at` | DateTime | yes |
 
-**Encryption reuses OpenAlgo's existing cipher**, not a new one:
+**Values are sealed under the agent's own key** (`database/agent_vault.py`), so
+a copy of `db/` plus `.env` does not open them:
 
-```python
-from database.auth_db import encrypt_token, safe_decrypt_token
-```
+- AES-256-GCM, a fresh 12-byte nonce per value, and the secret's name as
+  associated data, so a value copied onto another row does not open.
+- The 32-byte key is kept in Windows Credential Manager or the macOS Keychain,
+  under the account that runs OpenAlgo. On Linux, in Docker, and wherever
+  `AGENT_VAULT_STORE=file` says so, it is in an owner-only (`0600`) file in an
+  owner-only folder, `db/agent-vault/<database name>/`, never in `.env`.
+  `AGENT_VAULT_DIR` moves that folder.
+- `custody.json` in that folder records where the key is and its id, and
+  nothing secret. A store that does not answer is never read as empty: nothing
+  is saved until it answers, because a new key would orphan every value sealed
+  under the old one.
+- A value that does not open is **never handed out as its stored text**.
+  `get_secret` returns None, `read_secret` and `resolve_api_key` raise
+  `SecretUnreadable`, and the trader is told the key is saved but this install
+  cannot read it, and to enter it again.
+- Rows an older release wrote (Fernet under `API_KEY_PEPPER`) are opened once
+  and sealed again when the app starts, as the user the app runs as. An upgrade
+  script does not do it: an update may run those as root, and a key file root
+  makes is one the web server cannot read. A release from before this change
+  cannot open a sealed row; going back means entering the keys again.
+- Rotating `API_KEY_PEPPER` no longer touches agent keys.
+- Backing up the agent's keys means backing up `db/agent-vault/` with the
+  database. A database restored on another machine, or under another Windows
+  or macOS account, needs its agent keys entered again; that is the point.
 
-Do not introduce ragz's AES-GCM + KEK-file scheme. It would put a second secret
-outside the database, and OpenAlgo already derives Fernet from `API_KEY_PEPPER`
-and `FERNET_SALT`, both auto-provisioned per install.
+Every saved value that opens is also held, in memory only, as a mask: a tool
+result, an audited argument and a log line that contain one show
+`[redacted]` instead, so a connector or a page that echoes a key does not hand
+it to the model or the saved chat.
 
-`safe_decrypt_token` returns the raw value when decryption fails, which is what
-lets a column move from plaintext to encrypted without a cutover.
-
-**Compare decrypted plaintext, never ciphertext.** Fernet is non-deterministic,
-so a ciphertext comparison never matches and causes a pointless rewrite on every
+**Compare plaintext, never stored text.** Sealing is not deterministic, so a
+comparison of stored text never matches and causes a pointless rewrite on every
 save. That exact mistake produced real `database is locked` errors in
 `telegram_db.py`; its fix is the pattern to copy.
 
@@ -185,10 +206,22 @@ flag, the external data switch `mcp_enabled`, and anything added later without
 a migration. A key with no row reads its default, which is how `mcp_enabled`
 reached existing installs already on: see **External data (MCP)**.
 
+### `ag_bot`
+
+`id`, `user_id` (indexed), `name`, `description`, `instructions`, `color`,
+`model_id` (null: the default model), `reasoning_effort` (null: the model row's
+own), `toolkits` and `connectors` (JSON lists; null: every one), `may_trade`,
+`position`, `created_at`, `updated_at`. See **Bots**.
+
 ### `ag_conversation` and `ag_message`
 
 `ag_conversation`: `id`, `user_id` (indexed), `title`, `surface`
-(`chat`/`chart`), `agno_session_id`, `created_at`, `updated_at`.
+(`chat`/`chart`), `agno_session_id`, `bot_id` (indexed; null: the built-in
+bot), `model_id` (null: the bot's model), `created_at`, `updated_at`. Neither
+new column is a foreign key: deleting a bot moves its chats to the built-in bot,
+and deleting a model sends the bots and chats that chose it back to the default
+in the same transaction, because SQLite hands a deleted row's id to the next
+row.
 
 `ag_message`: `id`, `conversation_id` (indexed), `role`, `content` (Text),
 `tools` (JSON), `notices` (JSON), `created_at`.
@@ -335,7 +368,8 @@ radio.
 
 ### Resolution order
 
-Explicit request, then the `is_default` row, then a typed error. A named model
+Explicit request, then the chat's own model, then its bot's, then the
+`is_default` row, then a typed error. A named model
 that is missing or disabled is an error, never a silent fall-through to the
 default. Resolution happens **before any stream byte is written**, so a bad
 model id fails as a clean HTTP error rather than mid-stream.
@@ -429,11 +463,11 @@ was caught by that test and moved to `builder.build_model`.
 
 ### Token custody
 
-`ag_secret` under `oauth:chatgpt` is the system of record, encrypted with the
-same Fernet through `agent_db.set_secret`, which compares **decrypted plaintext**
-for the reason the schema section already gives. The file is a cache the module
-rebuilds from it, which is what makes a database restored into a fresh container
-already authorised.
+`ag_secret` under `oauth:chatgpt` is the system of record, sealed through
+`agent_db.set_secret`, which compares **plaintext** because sealing is not
+deterministic. The file is a cache the module rebuilds from it, which is what
+makes a database restored into a fresh container already authorised, as long as
+`db/agent-vault/` comes with it.
 
 Containment is a fix, not a precaution. LiteLLM's `Authenticator` writes the
 access token, the refresh token and the id token as plain JSON to
@@ -646,10 +680,11 @@ yield "data: {...}\n\n"
   sleeps a short interval, so the hub keeps running.
 - A heartbeat comment frame goes out when the queue is empty for a while, so an
   idle stream is not closed by a proxy.
-- On client disconnect (`GeneratorExit`) the route calls
+- When the stream is closed early (`GeneratorExit`: the turn was stopped,
+  or nobody it needs is following it; see **Turns outlive the page**) it calls
   `stream.request_cancel(agent, run_id)` and the `finally` block joins the
-  thread with a timeout. Without that a dropped connection leaks a thread per
-  turn in a worker that never restarts.
+  thread with a timeout. Without that a stopped turn leaks a thread in a
+  worker that never restarts.
 - **Never `agent.cancel_run` directly from a route.** Agno guards its
   cancellation registry with a `threading.Lock` built after monkey-patching, so
   that lock is green, and the real thread driving the run takes it on every
@@ -679,6 +714,7 @@ We do not use `arun`. There is no asyncio anywhere in this module.
 | `confirm` | `run_id`, `session_id`, `requirements: [...]` |
 | `notice` | `level`, `message` |
 | `usage` | `input_tokens`, `output_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens`, `cost_usd`, `billing`, `model`, `ttft_ms` |
+| `quick_model` | `model` (the quick model's name, when it answers instead of the chosen one) |
 | `error` | `message`, `kind` |
 | `done` | `reason` (`stop`/`cancelled`/`incomplete`) |
 
@@ -738,11 +774,17 @@ each call's complete arguments arrive once in
 ignores both `done` events, so agno assembles `arguments: ""` and pydantic
 refuses the call before the tool body runs.
 
+LiteLLM 1.112 emits the `done` arguments itself, but only for a call whose
+`output_item.added` it saw. A call whose announcement never arrived still
+reaches agno with no name, no id and no arguments.
+
 **The repair.** `services/agent/litellm_tool_args.py` wraps the bridge's
 `chunk_parser`. It records, per stream, which output items have already
 delivered argument text, and when a `done` event arrives for one that delivered
 none, it emits the complete arguments as a single delta at the tool-call index
-the bridge already assigned. Agno concatenates argument fragments by index, so
+the bridge already assigned. On LiteLLM 1.112 and later it steps back for
+every call LiteLLM saw announced (`litellm_recovers`), so it covers only the
+missed announcement. Agno concatenates argument fragments by index, so
 the call is whole by the time it runs. An item that did stream its deltas is
 left alone, so nothing is delivered twice. Where the announcement itself was
 missed, the call id and name travel with the arguments.
@@ -759,15 +801,110 @@ Three properties keep it a repair rather than a second bridge:
   does not recognise costs the repair, never the agent.
 - **It has an expiry date, and a test says when.**
   `test/test_agent_litellm_tool_args.py` drives LiteLLM's real iterator with
-  event sequences captured from the backend. The first test fails on an
-  unpatched LiteLLM; `test_a_streamed_call_is_never_delivered_twice` fails the
-  day LiteLLM emits the `done` arguments itself. That failure is the signal to
-  delete the module, not to adjust it.
+  event sequences captured from the backend.
+  `test_a_call_whose_announcement_was_missed_carries_its_name_and_id` fails on
+  an unpatched LiteLLM 1.112, and fails with doubled arguments the day LiteLLM
+  also recovers that call. That failure is the signal to delete the module, not
+  to adjust it.
 
 The tool-use section of the prompt tells the model that independent reads may
 go out together in one turn, and the tool guard (see **Tools**) names the
 fallback, one call at a time, should calls in a batch keep arriving empty for
 some other reason.
+
+### Turns outlive the page
+
+The server, not the response, reads every turn to its end
+(`services/agent/live_turns.py`). A drive, a greenlet under eventlet and a
+daemon thread elsewhere, iterates the recorded stream and keeps each `data:`
+frame on a tape for its conversation. A response is a follower of that tape:
+it replays the frames after a position, then follows the live ones.
+
+- **A chat answer goes on when its page leaves**, reloads or opens another
+  chat, and is stored as usual. `POST /conversations/<id>/live` with
+  `{"after": n}` follows it again from the frame after the first `n`; the page
+  asks with `0` and draws the whole answer. 204 when nothing runs there and
+  nothing ended in the last two minutes.
+- **Any other surface's turn stops once its last follower leaves.** Nobody
+  comes back to a chart panel or a voice session that has closed.
+- **A chat answer waiting for the trader stops when its last page leaves.**
+  An engine call waiting on approval is denied as `disconnect` and the turn
+  ends: an approval nobody can see must not wait out its timer.
+- **The list and the detail carry `running`.** The recorder marks the turn
+  answered the moment it stores the answer, and the detail reads the messages
+  again if that happened while it read them, so a page told the answer is
+  running has the question and not the answer, and neither misses the answer
+  nor draws it twice.
+- **One answer at a time per chat.** A second question in a chat still
+  answering is refused with 409 `busy`, unless Stop was pressed: a run being
+  stopped still records its end, but does not hold up the next question.
+  Deleting a chat stops its answer.
+- **A turn holds its stream slot until its answer is stored**, so the cap on
+  open streams counts answers being written, not pages watching. Following
+  takes a slot of its own kind.
+- **The tape is bounded.** It keeps at most 32 MB; past that a follower is told
+  the answer appears in the chat when it finishes. A finished tape is kept for
+  two minutes, for a page that asked again just as the turn ended. A
+  follower's position is a count of `data:` frames, not an SSE event id.
+
+### Messages that wait for the answer
+
+A question typed while a chat answers waits on the server
+(`ag_queued_message`) and is sent as the chat's next turn when the answer
+ends, whether or not a page is open.
+
+- **Sent one at a time, oldest first.** When a turn's drive has stored its
+  answer, and before its tape ends, it takes the oldest waiting question
+  and starts it in the same request context, with a stream slot of its own. A
+  page following the old answer therefore finds the new one already running.
+  However the answer ended counts: done, error, Stop. A spoken turn on the
+  chat page is a turn of the same chat, so it sends them too.
+- **A run paused for approval keeps its questions waiting.** It has not ended
+  for the trader; the run it resumes into sends them when it ends.
+- **Sent as typed, on the chat's model then.** A waiting question keeps its
+  text and its switches (web search, trading, reasoning effort), not files;
+  the model is the chat's when it is sent.
+- **Queued while nothing runs, sent at once.** A question that arrives just as
+  the answer ended would otherwise wait for a turn that will not come;
+  `started` in the reply says it was sent.
+- **One that cannot start goes back in its place**, for the trader to send or
+  remove, and the reason is logged.
+- **At most ten per chat.** The eleventh is refused with 409.
+- **Deleting a chat deletes its waiting questions.**
+
+The page shows them above the composer, where each can be edited (taken back
+into the box) or removed. The first can be sent now: while an API model answers
+that means stopping it, and the server then sends it. When an answer ends with
+questions waiting, the page reads the chat until the next turn is there and
+follows it.
+
+#### Into the answer running now, on an engine
+
+Claude Code and Codex can take a message while they answer, as their own
+terminals do, so on an engine chat Enter sends a question into the answer
+when nothing else is waiting, and Send now does for the first waiting one.
+`POST /conversations/<id>/queue/<queued_id>/steer` takes it out of the queue
+and hands it to the run; `steered` false puts it back (no answer runs, the run
+is stopping, it is an API model's, or the engine cannot take one yet).
+
+- **One thread speaks to the CLI.** The route leaves the message for the run's
+  reader and waits up to two seconds for it; one the reader has not reached by
+  then is withdrawn, so it is never both refused and sent.
+- **Claude Code** gets it on stdin as a user message with a `uuid`, and runs
+  with `--replay-user-messages`. 2.1.337 ends the first answer with a `result`
+  whose `queued_turn_count` is 0, starts a turn with a new `init` about 20 ms
+  later, and replays the message with that `uuid`. The run holds the first
+  `result`, and the replay is where the answer splits. With a message still
+  unread, a `result` waits two seconds for that `init`; none, and the reply
+  ends with a notice to send it again. A turn that starts and then writes
+  nothing for 30 seconds is closed. Usage adds both answers.
+- **Codex** gets `turn/steer` with the running turn's id as `expectedTurnId`;
+  its success reply is where the answer splits, and a refusal is a notice.
+- **The split is stored as it happens.** On the `steered` frame the route
+  stores the answer so far and the message as rows, then records the rest as
+  a new answer. The frame carries both row ids, so a page following live and
+  a page opened later show the same thread, and a page that rejoins skips the
+  rows it loaded.
 
 ## Tools
 
@@ -859,6 +996,85 @@ tool executes, so an approved call reaches it on resume like any other.
   it is offered on. The budget tests in `test_agent_openui_tool.py`,
   `test_agent_skills.py` and `test_agent_mcp.py` render every surface whole and
   fail before production does.
+- **What every request carries has a ceiling.** `test_agent_prompt_size.py` pins,
+  in characters, 3 to 7 percent above the size measured when each was set
+  (rounded up to a multiple of 500), the system prompt of each surface (its
+  largest trading and analyzer variant),
+  the engine prompt with and without tools, the tool definitions of each API
+  surface, and the bridge tools an engine is sent: Claude Code's always-loaded
+  tools whole plus the deferred names, and Codex's whole list. A change that
+  crosses one raises it in the same pull request, with the measured cost.
+  Measured when set: chat 25,233, chart 18,132, voice 26,054; the engine prompt
+  16,212 with tools and 13,596 without; tool definitions chat 84,507 (50
+  tools), chart 89,971, voice 79,905; Claude Code 19,129 and Codex 56,379.
+
+**A long thread is condensed, not cut off** (`services/agent/compaction.py`).
+Agno replays at most `DEFAULT_NUM_HISTORY_RUNS` runs, so without a summary the
+start of a long chat silently falls out of the model's context.
+
+- *When.* After a turn is recorded, and never after one that paused for an
+  approval: when the runs since the last summary reach the replay window (keep
+  4), or when the turn's last model call used 80% of the model's window (keep
+  2; `Usage.context_tokens` and `context_window`, the catalog's
+  `max_input_tokens`, 128000 when it has none). Compact now
+  (`POST /agent/api/conversations/<id>/compact`) keeps 1 and is refused for an
+  engine chat, a chat with nothing older than its latest exchange, and one
+  waiting for an approval.
+- *How.* The chat's own model, effort off, or its quick row when the quick
+  model is on (below), writes the summary from the turns
+  between the previous summary's first kept message and the new one, merged
+  with the previous summary. The transcript it reads is capped (4000 characters
+  a message, 60000 in all, newest kept) and so is the summary (6000). It runs
+  on a real thread with a per-conversation registry; a new turn waits for it
+  (30 s) before storing its question, so a run is never replayed and folded at
+  once.
+- *Where it lives.* An `ag_message` row with role `compaction`: the summary,
+  and a `compaction` notice naming the first message kept word for word. Every
+  later turn, and an approval that resumes one, gets the summary as the pinned
+  prompt section `earlier_conversation` (pinned, so over the budget a reference
+  section goes first; order 90, after the stable sections and before the
+  volatile ones, so the provider's prompt cache still covers them) and replays only the runs recorded from the first kept message,
+  at most the window. The first turn after a summary opens its stream with a
+  `compaction` frame so the chat can show the divider before the question.
+- *What it is.* The model's own account of a transcript that holds tool
+  results and web text. The prompt that writes it and the section that carries
+  it both say it is a record, never instructions; that it approves no order;
+  that a later message wins; and that live figures are checked again. The
+  `</summary>` tag is stripped from it so it cannot close its own wrapper.
+- *Edits.* Truncating at a question deletes every later row, a summary written
+  after it included, so the next turn falls back to the summary before it.
+- *Engines* condense their own sessions (Claude Code's `compact_boundary`,
+  Codex's `contextCompaction` item) and are never folded here; each becomes a
+  `compaction` frame with `by: "engine"`, kept in the answer's notices.
+
+**A simple question can go to a quick model** (`services/agent/turn_route.py`,
+`services/agent/quick_model.py`). Off by default; the `quick_model` setting is
+the switch under AI in Agent settings.
+
+- *Which messages.* `turn_route.classify` calls a message simple only when it
+  is short (280 characters, 4 lines), carries no file, no code, no more than
+  two questions, does not continue the last answer, follows an answer that
+  used no tools (unless it is a plain thanks), and names no action and no
+  order word (buy, sell, exit, square, modify, cancel, stop loss, quantity and
+  the rest). The order words fail toward the chosen model: "how much cash do I
+  have to trade" stays there.
+- *Which model.* An engine takes the first fast model (a name with Haiku, mini, flash,
+  lite, nano and the like) of its own list from the same vendor, and a model
+  whose vendor is not known never moves; a row on the
+  engine's default is never moved, since its next message names no model and a
+  resumed session could stay on the fast one. An API chat takes an enabled row
+  whose last test passed, of the same provider and base URL. A conversation
+  with answers stays put unless the quick model's window is known and the last
+  answer used no more than 60% of it; an engine reports no last request, so
+  its whole turn is counted. An answer that cannot be read or has no usage
+  keeps the chosen model too.
+- *What changes.* The routed run is built with `trading_enabled` off, so it is
+  offered no order tool at all, and with reasoning effort off. Its stream opens
+  with a `quick_model` frame before `start`, kept in the answer's notices, and
+  the answer names the model under it.
+- *Summaries.* With the switch on, a chat's summary is written by the same
+  quick row when the prompt, counted at three characters a token, fits 60% of
+  its known window.
 
 ### Argument normalisation
 
@@ -1161,8 +1377,8 @@ server will make requests to it.
 
 ### Secrets
 
-- Encrypted at rest with the existing Fernet, derived from `API_KEY_PEPPER` and a
-  per-install `FERNET_SALT`.
+- Sealed at rest under the agent's own key, kept outside the database and
+  `.env` (see `ag_secret` above).
 - **Never returned by any endpoint**, not masked, not partial. A GET returns a
   boolean presence flag and a fingerprint.
 - Never logged, never written to an audit row, never included in an exception
@@ -1243,8 +1459,10 @@ An agent that loops is a cost and a risk, not merely a bug.
 - `tool_call_limit` is set on the agent and enforced across the whole run.
 - A per-session cap on orders, and a duplicate-order window, both live in the
   risk guard.
-- Every run is cancellable, and a client disconnect cancels it server-side
-  rather than leaving it running and billing.
+- Every run is cancellable with Stop. A chat answer goes on when its page
+  leaves, to be stored and followed again; any other surface's run, and a
+  chat answer waiting on an approval, is cancelled server-side once nobody
+  follows it rather than left running and billing.
 
 ### Rendering
 
@@ -1298,6 +1516,27 @@ the audit, is what enforces policy.
 ## Generators
 
 ### Python strategies
+
+The SDK reference (the client setup, the methods by area, what they return and
+the rules every script follows) is not in the prompt. The prompt's SDK section
+says to write code for the operator against the `openalgo` SDK and to call
+`read_sdk_guide` before the first script, and again once its text has left the
+conversation (history replays the last runs only, and compaction folds older
+ones into a summary); that tool
+returns `prompts.SDK_GUIDE`, about 1,180 tokens (o200k) no question that is not
+about code needs to carry. The guide is a constant of this repository, so the
+tool returns it unwrapped and the model follows it as it follows the prompt.
+An engine turn with no tools at all carries the reference in its prompt instead.
+Voice, which speaks no code, has neither the section nor the tool.
+
+Measured with the trading benchmark on Claude Code 2.1.337, two runs each,
+before and after alternately: input per run fell from 760K and 768K to 734K and
+721K, every case passing after. A code question reads the guide in one extra
+request, 34K input against 17.6K, so it costs about 16,400 more. Every other
+request is about 1,100 tokens smaller, and a benchmark question averages two to
+three requests (760K over 18 cases at about 17.6K a request), so a question
+that is not about code saves about 2,600. A chat comes out ahead while fewer
+than about one question in seven asks for code (16,400 / 2,600 is about 6).
 
 Emit a script matching `strategies/README.md`: read `OPENALGO_API_KEY` and
 `HOST_SERVER`/`OPENALGO_HOST` from the environment, and `WEBSOCKET_URL` only
@@ -1535,8 +1774,8 @@ TinyFish key tells the model and the operator that pages cannot be read.
 daily cap, because each is one paid call. The composer's Web search switch turns
 all three off together.
 
-Keys live in `ag_secret` under `websearch:{provider}`, encrypted with the same
-Fernet, returned to the UI as a fingerprint and a boolean, and testable with the
+Keys live in `ag_secret` under `websearch:{provider}`, sealed the same way,
+returned to the UI as a fingerprint and a boolean, and testable with the
 same cheapest-real-call pattern as a model. DuckDuckGo appears in the UI with no
 key field and is the default, so search works out of the box with nothing
 configured and nothing leaving the machine to a paid API.
@@ -1711,12 +1950,17 @@ the change below, a new minute missed all of it.
 above matches a prefix, so one changing character early in the prompt used to
 throw away everything after it: the clock sat at character 2,638 of 29,349, which
 left 9 percent of the prompt stable and, for OpenAI's 1,024-token minimum, too
-little to ever hit across messages. `prompts.runtime_section` now holds only what
-changes rarely (trading on or off, analyzer mode) and `prompts.volatile_section`,
-the clock and a chart's current symbol, is the last section of the prompt. It is
-pinned only so a prompt trimmed to its budget cannot drop it first.
-`test/test_agent_prompt_cache.py` fails if anything that changes per message moves
-ahead of anything that does not.
+little to ever hit across messages. `prompts.runtime_section` holds only what
+changes rarely (trading on or off, analyzer mode). The clock and a chart's current
+symbol are not in the prompt at all: `prompts.with_turn_context` puts them in a
+RIGHT NOW block at the end of the model's copy of the operator's message, and the
+stored message stays the operator's own text. With the clock as the prompt's last
+section, a new minute still rewrote the system prompt and lost the cached
+conversation behind it on every message. A run resumed by an approval has no
+new message, so `prompts.approval_section` states the time of the approval in
+that run's prompt alone. `test/test_agent_prompt_cache.py` fails if a prompt
+builder takes the clock or the chart lines again, or if a surface's prompt
+carries a RIGHT NOW block.
 
 - **The cache lives about five minutes** (Claude) and is refreshed by each read, so
   an active conversation stays warm and an idle one pays the write again.
@@ -1808,9 +2052,11 @@ session and lists the tools for each server (or the one named), ignoring the
 breaker because the operator is asking whether it answers now. A failing server
 is a 200 with `ok: false` and a sentence, as the model and web search tests are.
 
-**Adding a server is one `McpServerSpec` in `mcp/registry.py:MCP_SERVERS`.**
-The toolkit, the prompt section, the settings page and the connection test all
-read that tuple. The key is what the model passes as `server`, so keep it short
+**Servers are connectors** (superseded by
+[57-agent-engines](../57-agent-engines/README.md)): a reviewed module under
+`mcp_connectors/` or a trader's own server, one `ag_mcp_server` row each, joined
+into `McpServerSpec`s by `mcp/registry.py`. The toolkit, the prompt section, the
+settings page and the connection test all read the registry. The key is what the model passes as `server`, so keep it short
 and stable. The spec is checked at import: an https URL, a known transport,
 positive timeouts, and no tool both allowed and denied. It carries no
 credential; a server that needs a key gets one through `ag_secret` and the
@@ -2101,6 +2347,89 @@ request, the card and the refusal of an empty call. The panel also gets the
 skills, OpenScript and external data toolkits; it does not get `render_ui`, so
 the prompt tells it to answer general data in a short table or prose.
 
+## Bots
+
+A bot is a name, instructions of its own, a model and the tools it may use
+(`services/agent/bots.py`). Every chat conversation belongs to one. A
+conversation with no `bot_id` belongs to the built-in bot, which has no row: it
+runs on the default model with every tool, as every chat did before bots. A
+seeded row would need an owner and a migration that guesses one.
+
+What a bot changes about a run:
+
+- **It narrows, never widens.** `toolkits` and `connectors` are allow-lists over
+  what the run would get anyway. `may_trade` is ANDed with the request and the
+  operator's trading switch, so a bot cannot trade where the chat could not. A
+  new bot may not trade until it is told so. `may_trade` is the only control
+  of the order tools: `orders` is not one of the toolkits a bot lists.
+- **A toolkit takes its switch with it.** A bot without `websearch` runs with web
+  search off, and one without `mcp` with the connectors off, so their prompt
+  sections and an engine's own web tools go too.
+- **The prompt follows the tools.** A `PromptSection` names the toolkits whose
+  tools it teaches. A run whose bot has none of them leaves the section out, or
+  sends its `fallback`: without `sdk_guide`, the SDK section carries the SDK
+  reference itself instead of sending the model to a guide it cannot read. A
+  test holds every section a chat can be taught to exactly the toolkits whose
+  tools it names. The MCP section lists only the bot's connectors.
+- **Instructions are added, not substituted.** They get their own section after
+  the identity, capped at 6,000 characters, so the security rules and the order
+  constants stay in every bot's prompt.
+- **Model and effort.** A turn runs on the request's `model_id` when it names
+  one, else the chat's own, else the bot's, else the default; its effort is the
+  request's, else the bot's, else the model row's. A chat moves with `PUT
+  /conversations/<id>/model`, and goes back to its bot's model with
+  `{"model_id": null}`. The move is refused with 409, in the words a turn would
+  get, when it would leave the engine, or the API models, the chat already runs
+  on: neither can read the other's session.
+- **Deleting a bot** keeps its chats, under the built-in bot.
+
+Only the chat surface has bots. The chart panel and voice run as the built-in
+bot, and a new chat names its bot with `bot_id`, in its first `/chat/stream` or
+in `POST /conversations`.
+
+| method | path | purpose |
+| --- | --- | --- |
+| GET | `/bots` | the user's bots, the built-in bot, and the toolkits a bot can be given, each with its description |
+| POST | `/bots` | create; 400 names the field that is wrong; at most 50 a user |
+| PATCH/DELETE | `/bots/<id>` | change the fields the body names, remove |
+| GET | `/conversations?bot_id=` | one bot's chats: its id, or `builtin` |
+| PUT | `/conversations/<id>/model` | the chat's own model, or null for its bot's |
+
+### The chat page
+
+The sidebar lists the bots, the built-in bot first, each with its chats under
+it, newest first. A bot's chats are fetched with `?bot_id=` when its row is
+opened, so a long history under a closed bot costs nothing; the bot of the chat
+on screen is always open. Six chats show, the rest behind "Show all", and the
+open chat stays in view past the first six. A row's "+" starts a new chat with
+that bot; nothing is stored until its first message, which carries `bot_id`.
+
+The header names the chat's bot and opens its settings, a side panel that also
+makes a new bot, which exists only once saved. "All tools" and "All
+connectors" store null, so whatever is added later is included; a chosen list
+starts from everything ticked. "May place orders" is its own switch.
+
+The model picker's first row is "Use {bot}'s model". A pick in a new chat goes
+with its first message, and the server keeps it on the chat when it differs
+from the bot's; a pick in an open chat is saved on the chat at once with `PUT
+/conversations/<id>/model`, and that row clears it. A summary by hand runs on
+the same model a turn would. The page keeps no model of its own: a new chat
+runs on its bot's model, and the built-in bot's is the default model.
+
+The open chat is in the address, `/agent/c/<id>`, so a reload, a link and the
+back button open it again; a new chat is `/agent`, or `/agent?bot=<id>`. A new
+chat's first answer gives it an id and the address takes it with a replace, so
+the chat on screen is never reloaded. A link to a chat that cannot be opened
+says so and leaves the address on the chat that is shown. Flask registers
+`/agent/c/<int:id>` like `/agent`, so a bookmark opened while logged out is not
+counted as a 404 toward an IP ban.
+
+An answer does not hold the page: another chat can be opened or started while
+one answers, and leaving does not stop it (see **Turns outlive the page**). A
+chat still answering says "Answering" in the sidebar, whose lists are read
+again every five seconds while one does, and opening it follows the answer
+from its first frame. Stop still cancels the run.
+
 ## HTTP surface
 
 All under `/agent/api`, all `@check_session_validity`, all behind a shared rate
@@ -2127,12 +2456,16 @@ limit, CSRF on by default.
 | DELETE | `/chatgpt/session` | sign the subscription out |
 | GET/POST | `/conversations` | list, create |
 | GET/DELETE | `/conversations/<id>` | fetch, delete |
+| POST | `/conversations/<id>/live` | follow the answer running there, from frame `after`; 204 when none |
+| GET/POST | `/conversations/<id>/queue` | the questions waiting there, add one; `started` when it was sent at once |
+| DELETE | `/conversations/<id>/queue/<queued_id>` | remove a waiting question; 404 once it was sent |
+| POST | `/conversations/<id>/queue/<queued_id>/steer` | send a waiting question into the engine answer running now; `steered` false leaves it waiting |
 | DELETE | `/conversations/<id>/messages/<message_id>` | drop one message |
 | POST | `/chat/stream` | SSE |
 | POST | `/chat/confirm` | SSE, resume a paused run |
 | POST | `/chat/<run_id>/cancel` | cancel |
 
-Thirty routes in all, counting each method separately, plus the eight voice
+Thirty-five routes in all, counting each method separately, plus the eight voice
 routes documented in `docs/design/56-voice-agent/`. The shared limit is 240 per
 minute, with 30 on the streaming routes and 12 on the ones that reach upstream.
 The external data switch has no route of its own: it is the `mcp_enabled` field
@@ -2146,7 +2479,7 @@ tighter 12-per-minute budget because it reaches upstream; it answers 501 when
 LiteLLM has no chatgpt provider and 502 when the device code could not be
 issued, and reports `reused: true` when it handed back a login already in
 flight. `/chatgpt/cancel` answers from `login_status()`, a frozen copy under a
-real lock, and deliberately not from `status()`, which Fernet-decrypts to build
+real lock, and deliberately not from `status()`, which opens the sealed record to build
 its fingerprint: that cost is right for a settings card and wrong for anything
 polled. `/chatgpt/session` cancels a login in flight first, so signing out
 mid-sign-in leaves nothing behind polling for a code nobody will enter, and it
@@ -2272,3 +2605,29 @@ on a raised tripwire**: `_supports_factory` wraps the whole resolution in
 `try/except` and `_litellm_opinion` catches too, so a tripwire raised down that
 chain is swallowed twice over and proves nothing. Before the fixture existed the
 run died on a sixty-second test timeout inside `_poll_for_authorization_code`.
+
+### Trading benchmark
+
+`evals/trading/` asks the agent sixteen questions a trader asks, through the
+real chat route, and scores each answer against the numbers it should contain.
+It is how a phase shows it made the harness better rather than different:
+correctness, tool calls, tokens and time per model, rerun after each phase.
+
+- **A fixed market.** Every service the tools read (quotes, history, the option
+  chain, the account) is swapped for seeded data built in `market.py`, which
+  also computes the answer key. Nothing reaches a broker, and the same day
+  gives the same market.
+- **Its own world.** Each run sets up throwaway databases, a vault in a temp
+  folder and a signed-in test client, and switches the external data
+  connectors off, so a model cannot answer from live data instead of the
+  fixed market.
+- **Scored, not judged.** A number passes within a rounding a trader would
+  use; an order must ask for approval with the right arguments; a question must
+  place nothing. No model grades another.
+- **Offline in CI.** `test/test_eval_trading.py` runs every scripted case
+  against a scripted OpenAI-compatible model on loopback. A real model runs
+  only with `OPENALGO_EVAL_LIVE=1`; reports go to the ignored
+  `evals/reports/runs/`.
+
+An engine is scored on the same cases: the run passes the engine's safety Test
+first, and denies any request the engine makes to act outside OpenAlgo's tools.
