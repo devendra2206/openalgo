@@ -503,6 +503,80 @@ def test_process_new_candle_no_exit_when_rsi_merely_sits_past_threshold(script_m
     assert exit_calls == []
 
 
+def test_process_new_candle_exits_on_a_cross_made_on_yesterdays_last_candle(script_module, engine, monkeypatch):
+    """The 15:15 candle closes after the day's last check. At 10:17 a cross
+    made ON it (14:15 at 35 -> 15:15 at 30) must exit, even though 15:15 ->
+    09:15 (30 -> 28) is no cross. Before 2026-12-06 this trade stayed open."""
+    pos = engine.state.position
+    pos.side = "PE"
+    pos.short_symbol = "NIFTY28MAR2420000PE"
+    exit_calls = []
+    monkeypatch.setattr(engine, "_exit_position", lambda reason: exit_calls.append(reason))
+
+    engine._process_new_candle(cur_rsi=28.0, prev_rsi=30.0, overnight_prev_rsi=35.0)
+
+    assert pos.pending_reentry_side == "CE"
+    assert exit_calls == ["rsi_reversal"]
+
+
+def test_process_new_candle_overnight_cross_above_exits_a_ce(script_module, engine, monkeypatch):
+    pos = engine.state.position
+    pos.side = "CE"
+    pos.short_symbol = "NIFTY28MAR2424000CE"
+    exit_calls = []
+    monkeypatch.setattr(engine, "_exit_position", lambda reason: exit_calls.append(reason))
+
+    engine._process_new_candle(cur_rsi=55.0, prev_rsi=53.0, overnight_prev_rsi=50.0)
+
+    assert pos.pending_reentry_side == "PE"
+    assert exit_calls == ["rsi_reversal"]
+
+
+def test_process_new_candle_no_overnight_exit_without_a_cross(script_module, engine, monkeypatch):
+    """Yesterday's 15:15 candle already past the level on the bar before it
+    too: no cross anywhere, no exit."""
+    pos = engine.state.position
+    pos.side = "PE"
+    pos.short_symbol = "NIFTY28MAR2420000PE"
+    exit_calls = []
+    monkeypatch.setattr(engine, "_exit_position", lambda reason: exit_calls.append(reason))
+
+    engine._process_new_candle(cur_rsi=28.0, prev_rsi=30.0, overnight_prev_rsi=31.0)
+
+    assert pos.pending_reentry_side == ""
+    assert exit_calls == []
+
+
+def _hourly_bars(closes, last_day_candles):
+    """Closes on 1h candles: all but the last `last_day_candles` on 2026-12-03,
+    the rest on 2026-12-04, plus one still-forming bar that the code drops."""
+    import pandas as pd
+    n = len(closes)
+    idx = sorted(pd.Timestamp("2026-12-03 15:15") - pd.Timedelta(hours=k) for k in range(n - last_day_candles))
+    idx += [pd.Timestamp("2026-12-04 09:15") + pd.Timedelta(hours=k) for k in range(last_day_candles + 1)]
+    closes = list(closes) + [closes[-1]]
+    return pd.DataFrame({"open": closes, "high": closes, "low": closes, "close": closes, "volume": 0}, index=idx)
+
+
+def test_get_rsi_signal_returns_overnight_rsi_only_at_the_days_first_check(script_module, monkeypatch):
+    import numpy as np
+    monkeypatch.setattr(script_module, "_restore_last_candles", lambda client, bars: bars)
+    closes = list(np.linspace(100, 130, 30)) + [125.0, 120.0]
+    client = MagicMock()
+
+    client.history.return_value = _hourly_bars(closes, last_day_candles=1)   # 09:15 is the newest closed
+    cur, prev, key, overnight = script_module._get_rsi_signal(client)
+    rsi = np.asarray(script_module.ta.rsi(np.asarray(closes, dtype=float), script_module.config.rsi_period))
+    assert key.startswith("2026-12-04 09:15")
+    assert overnight == pytest.approx(float(rsi[-3]))
+    assert prev == pytest.approx(float(rsi[-2]))
+
+    client.history.return_value = _hourly_bars(closes, last_day_candles=2)   # 10:15 is the newest closed
+    cur, prev, key, overnight = script_module._get_rsi_signal(client)
+    assert key.startswith("2026-12-04 10:15")
+    assert overnight is None
+
+
 def test_process_new_candle_enters_fresh_when_flat(script_module, engine, monkeypatch):
     enter_calls = []
     monkeypatch.setattr(engine, "_enter_position", lambda side: enter_calls.append(side))

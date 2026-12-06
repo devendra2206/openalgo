@@ -35,6 +35,13 @@ crosses below 32; that same crossing is itself a fresh CE signal, so the new
 leg opens the moment the old leg's close is CONFIRMED by the fill-watcher --
 not gated to the next scheduler tick / hourly boundary (same-bar reversal).
 
+The day's last candle (15:15-15:30) closes after the last check, so it is
+checked at the next morning's first check (10:17), together with that
+morning's 09:15 candle: a cross made ON the 15:15 candle (14:15 -> 15:15)
+exits then, as does one between the 15:15 and 09:15 candles (author
+2026-12-06; before this, a cross on the 15:15 candle was never seen and the
+trade stayed open). Nothing is decided before 10:17.
+
 No premium-based stop-loss, no profit target -- the monthly hedge is the
 only defined-risk mechanism.
 
@@ -1410,10 +1417,16 @@ def _restore_last_candles(client, bars):
         return bars
 
 
-def _get_rsi_signal(client, require_fresh_by: Optional[datetime] = None) -> tuple[Optional[float], Optional[float], Optional[str]]:
+def _get_rsi_signal(client, require_fresh_by: Optional[datetime] = None
+                    ) -> tuple[Optional[float], Optional[float], Optional[str], Optional[float]]:
     """Fetch client.history(interval="1h") for NIFTY spot, unconditionally
     drop the still-forming last bar, compute RSI(14) over the closed bars.
-    Returns (cur_rsi, prev_rsi, candle_key) -- prev_rsi is the PREVIOUS
+    Returns (cur_rsi, prev_rsi, candle_key, overnight_prev_rsi).
+    overnight_prev_rsi is set only when the previous closed bar is an
+    EARLIER day's last candle (the day's first check): the RSI of the bar
+    before that one, so the caller can also test the cross made ON the
+    previous day's 15:15 candle, which no check of that day could see.
+    None otherwise. prev_rsi is the PREVIOUS
     closed bar's own RSI (needed for a genuine cross-detection, not just
     "RSI happens to sit past the threshold" -- see _crossed_below/above
     below), read directly off the same freshly-fetched array rather than
@@ -1434,13 +1447,13 @@ def _get_rsi_signal(client, require_fresh_by: Optional[datetime] = None) -> tupl
                                start_date=start.isoformat(), end_date=end.isoformat())
     except Exception as exc:
         Log.warning(f"history() failed for RSI signal: {exc}")
-        return None, None, None
+        return None, None, None, None
     if _is_error_response(bars):
         Log.warning(f"history() error response for RSI signal: {bars}")
-        return None, None, None
+        return None, None, None, None
     if bars is None or bars.empty:
         Log.warning("history() returned no data for RSI signal.")
-        return None, None, None
+        return None, None, None, None
     # Before anything reads them: each completed day's last candle as it
     # really closed, not with the next morning's pre-open folded in.
     bars = _restore_last_candles(client, bars)
@@ -1448,7 +1461,7 @@ def _get_rsi_signal(client, require_fresh_by: Optional[datetime] = None) -> tupl
         bars = bars.iloc[:-1]
     if bars.empty:
         Log.warning("Only a still-forming candle available for RSI signal -- no closed candle yet.")
-        return None, None, None
+        return None, None, None, None
     candle_interval = timedelta(hours=1)
     if require_fresh_by is not None and bars.index[-1] + candle_interval < require_fresh_by:
         raise CandleNotYetFresh(
@@ -1458,16 +1471,26 @@ def _get_rsi_signal(client, require_fresh_by: Optional[datetime] = None) -> tupl
     if len(bars) < config.rsi_period + 2:
         Log.warning(f"Only {len(bars)} closed {config.intraday_interval} bars after dropping the "
                     f"still-forming one (need >= {config.rsi_period + 2} for a stable RSI) -- no signal.")
-        return None, None, None
+        return None, None, None, None
 
     close = bars["close"].to_numpy(dtype=float)
     rsi = np.asarray(ta.rsi(close, config.rsi_period))
     candle_key = str(bars.index[-1])
     cur_rsi = float(rsi[-1])
     prev_rsi = float(rsi[-2]) if len(rsi) >= 2 else None
+    # The day's first check: the previous bar is an earlier day's last
+    # candle (15:15), closed after that day's last check. Its own cross
+    # (the bar before it -> it) is handed back so the caller can test it.
+    overnight_prev_rsi = None
+    if len(rsi) >= 3 and bars.index[-2].date() < bars.index[-1].date():
+        v = float(rsi[-3])
+        overnight_prev_rsi = None if np.isnan(v) else v
+    overnight = ("" if overnight_prev_rsi is None else
+                 f", previous day's last candle {bars.index[-2].strftime('%d-%b %H:%M')} "
+                 f"rsi {overnight_prev_rsi:.2f} -> {prev_rsi:.2f}")
     Log.info(f"[RSI] candle={candle_key} close={close[-1]:.2f} rsi={cur_rsi:.2f} "
-             f"(prev={prev_rsi if prev_rsi is None else round(prev_rsi, 2)})")
-    return cur_rsi, prev_rsi, candle_key
+             f"(prev={prev_rsi if prev_rsi is None else round(prev_rsi, 2)}{overnight})")
+    return cur_rsi, prev_rsi, candle_key, overnight_prev_rsi
 
 
 def _crossed_below(prev_rsi: Optional[float], cur_rsi: float, threshold: float) -> bool:
@@ -2637,11 +2660,12 @@ class StrategyEngine:
             # already be well past session_start).
             session_start_today = datetime.now(IST).replace(hour=9, minute=15, second=0, microsecond=0)
             fresh_gate = trigger_boundary if trigger_boundary > session_start_today else None
-            cur_rsi = prev_rsi = candle_key = None
+            cur_rsi = prev_rsi = candle_key = overnight_prev_rsi = None
             max_attempts = config.rsi_freshness_max_retries
             for attempt in range(1, max_attempts + 1):
                 try:
-                    cur_rsi, prev_rsi, candle_key = _get_rsi_signal(self.client, require_fresh_by=fresh_gate)
+                    cur_rsi, prev_rsi, candle_key, overnight_prev_rsi = _get_rsi_signal(
+                        self.client, require_fresh_by=fresh_gate)
                     break
                 except CandleNotYetFresh as exc:
                     if attempt < max_attempts:
@@ -2668,7 +2692,7 @@ class StrategyEngine:
                 self.state.last_rsi_prev = cur_rsi
                 self.state.last_candle_key = candle_key or ""
                 self.save_state()
-                self._process_new_candle(cur_rsi, prev_rsi)
+                self._process_new_candle(cur_rsi, prev_rsi, overnight_prev_rsi)
         except Exception as exc:
             Log.exception(f"RSI signal fetch/processing failed: {exc}")
         finally:
@@ -2677,15 +2701,24 @@ class StrategyEngine:
     # -------------------------------------------------------------------
     # RSI signal -> single-slot state machine control flow
     # -------------------------------------------------------------------
-    def _process_new_candle(self, cur_rsi: float, prev_rsi: Optional[float]):
+    def _process_new_candle(self, cur_rsi: float, prev_rsi: Optional[float],
+                            overnight_prev_rsi: Optional[float] = None):
+        """overnight_prev_rsi: at the day's first check only, the RSI of the
+        bar before the previous day's last candle. The cross made ON that last
+        candle (overnight_prev_rsi -> prev_rsi) then counts as well, because
+        it closed after that day's last check (author 2026-12-06)."""
         pos = self.state.position
         side = pos.side
 
         exit_condition = False
         if side == "PE":
-            exit_condition = _crossed_below(prev_rsi, cur_rsi, config.rsi_bear_threshold)
+            exit_condition = (_crossed_below(prev_rsi, cur_rsi, config.rsi_bear_threshold)
+                              or (prev_rsi is not None and _crossed_below(
+                                  overnight_prev_rsi, prev_rsi, config.rsi_bear_threshold)))
         elif side == "CE":
-            exit_condition = _crossed_above(prev_rsi, cur_rsi, config.rsi_bull_threshold)
+            exit_condition = (_crossed_above(prev_rsi, cur_rsi, config.rsi_bull_threshold)
+                              or (prev_rsi is not None and _crossed_above(
+                                  overnight_prev_rsi, prev_rsi, config.rsi_bull_threshold)))
 
         if side and exit_condition:
             new_side = "CE" if side == "PE" else "PE"
