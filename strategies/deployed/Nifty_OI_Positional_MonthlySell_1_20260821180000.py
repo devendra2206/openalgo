@@ -1547,20 +1547,22 @@ def _cycle_next_trading_day(d) -> "datetime.date":
     return _next_trading_day(d)
 
 
-def _official_day_close(client, day) -> Optional[float]:
-    """NIFTY's official close of `day`, from the broker's daily series.
+def _official_day_close(client, day, symbol: str = UNDERLYING_SYMBOL,
+                        exchange: str = UNDERLYING_SPOT_EXCHANGE) -> Optional[float]:
+    """The official close of `day` (NIFTY's unless a symbol is given), from the
+    broker's daily series.
 
     Intraday candles stop at 15:30 with the last traded price, which is not the
     official close: from 07-Dec-2026 the two differ every day, by up to 76
     points (docs/CUSTOMIZATIONS.md, 2026-12-12). None if not served."""
     try:
-        daily = client.history(symbol=UNDERLYING_SYMBOL, exchange=UNDERLYING_SPOT_EXCHANGE,
+        daily = client.history(symbol=symbol, exchange=exchange,
                                interval="D", start_date=day.isoformat(), end_date=day.isoformat())
         if _is_error_response(daily) or daily is None or getattr(daily, "empty", True):
             return None
         closes = [float(c) for ts, c in zip(daily.index, daily["close"], strict=True) if ts.date() == day]
     except Exception as exc:
-        Log.warning(f"history() (official close, D) failed for {UNDERLYING_SYMBOL}: {exc}")
+        Log.warning(f"history() (official close, D) failed for {symbol}: {exc}")
         return None
     return closes[-1] if closes and 0 < closes[-1] < float("inf") else None
 
@@ -2091,7 +2093,9 @@ def fetch_reference_oi_premium(client, symbol: str, exchange: str,
         return hit
 
     reading = _fetch_reference_oi_premium_uncached(client, symbol, exchange, reference)
-    if reading is not None:
+    # A reading still on the last traded price is usable but not remembered, so
+    # the next check asks for the official close again.
+    if reading is not None and reading.get("official", True):
         with _REFERENCE_CACHE_LOCK:
             _REFERENCE_CACHE[cache_key] = reading
     return reading
@@ -2118,8 +2122,18 @@ def _fetch_reference_oi_premium_uncached(client, symbol: str, exchange: str,
             Log.warning(f"No {symbol}.{exchange} candle found on reference date {ref_date}")
             return None
         last = bars.iloc[-1]
+        # Premium: the option's official day close (author 2026-12-12). OI stays
+        # on the candle: the broker's daily series reports every option's OI as 0.
+        official = _official_day_close(client, ref_date, symbol, exchange)
+        if official is None:
+            Log.warning(f"[Close] no official close for {symbol} on {ref_date.strftime('%d-%b')} -- using "
+                        f"its last traded price {float(last['close']):.2f}, will ask again at the next check.")
+        else:
+            Log.info(f"[Close] {symbol} {ref_date.strftime('%d-%b')} official close {official:.2f} "
+                     f"(last traded price {float(last['close']):.2f})")
         return {
-            "premium": float(last["close"]),
+            "premium": float(last["close"]) if official is None else official,
+            "official": official is not None,
             "open": float(last.get("open", last["close"])),
             "high": float(last.get("high", last["close"])),
             "low": float(last.get("low", last["close"])),

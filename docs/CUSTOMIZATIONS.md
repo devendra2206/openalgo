@@ -2375,8 +2375,16 @@ only for the middle period.
   (0.5% limit) is now the official one (`_official_day_close`); the log label
   reads `11-Dec official`. From 08-Dec to 11-Dec the gap had been off by up to
   0.29 points, with the same reference mode on all four days. If no official
-  close is served, the last price is used with a `[Close]` warning. Their OPTION
-  references (premium and OI of each strike) still come from intraday candles.
+  close is served, the last price is used with a `[Close]` warning.
+- **OI Positional, option references:** on a normal (no gap) day the previous
+  day's premium of each strike is now that option's official close, one extra
+  `D` call per strike per day (about 0.5s). Its OI stays on the last 15m candle,
+  because the daily series reports every option's OI as 0. If the official close
+  is not served, the last price is used with a warning, is not remembered, and
+  the next check asks again. Compared on 22 December strikes over 8 to 11 Dec,
+  four times a day: 2 of 352 verdicts change (9 Dec, 25000PE and 26800PE).
+  `Nifty_OI_WeeklyBuy_MonthlySell_1` still takes its option references from
+  intraday candles (user decision, 2026-12-12).
 - Not yet observed: whether yesterday's daily bar is already served at 09:31.
   It was correct at 10:55 on 05-Nov.
 - Tests: `test/test_leaps_last_candle.py`, `test/test_oi_positional_strategy.py`

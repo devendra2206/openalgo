@@ -485,6 +485,9 @@ def main():
 
         class C:
             def history(self, **k):
+                if k["interval"] == "D":       # the official close: see t46
+                    return pd.DataFrame({"close": [101.0]}, index=pd.DatetimeIndex(
+                        ["2026-10-30"], tz="Asia/Kolkata"))
                 calls["n"] += 1
                 if calls["fail"]:
                     return pd.DataFrame()
@@ -1953,9 +1956,60 @@ def main():
         got = eng.state.today_realized_pnl
         assert abs(got - want) < 0.01, f"realized PnL {got} != {want}"
 
+    # 46 ------------------------------------------------------------------
+    @case("yesterday's option premium is its official day close; OI stays on the candle")
+    def t46():
+        """Author 2026-12-12: "you should always use office close price". The
+        last 15-minute candle closes on the last traded price. The daily
+        series has the official close but reports every option's OI as 0."""
+        import pandas as pd
+        asked, served = [], {"official": 106.25, "raise": False}
+
+        class C:
+            def history(self, **k):
+                asked.append((k["symbol"], k["exchange"], k["interval"], k["start_date"], k["end_date"]))
+                if k["interval"] == "D":
+                    if served["raise"]:
+                        raise RuntimeError("daily series down")
+                    if served["official"] is None:
+                        return pd.DataFrame()
+                    return pd.DataFrame({"close": [90.0, served["official"]], "oi": [0.0, 0.0]},
+                                        index=pd.DatetimeIndex(["2026-12-10", "2026-12-11"], tz="Asia/Kolkata"))
+                idx = pd.date_range("2026-12-11 14:45", periods=3, freq="15min", tz="Asia/Kolkata")
+                return pd.DataFrame({"close": [99.0, 98.0, 104.0], "oi": [4e5, 5e5, 6e5]}, index=idx)
+
+        ref = m.ReferenceSnapshot(reference_date="2026-12-11", mode="prev_close",
+                                  reference_time_iso="2026-12-11", computed=True)
+        sym, c = "NIFTY29DEC2625500PE", C()
+
+        def read():
+            return m.fetch_reference_oi_premium(c, sym, "NFO", ref)
+
+        m.clear_reference_cache()
+        got = read()
+        assert got["premium"] == 106.25, f"official close expected, got {got['premium']}"
+        assert got["oi"] == 6e5, f"OI must come from the candle, got {got['oi']}"
+        assert (sym, "NFO", "D", "2026-12-11", "2026-12-11") in asked, asked
+        n = len(asked)
+        read()
+        assert len(asked) == n, "an official reading is remembered for the day"
+        # premium now 105: up on the last traded price, DOWN on the official close
+        assert m.classify_oi_premium(105.0 - got["premium"], 1e5) \
+            != m.classify_oi_premium(105.0 - 104.0, 1e5), "the verdict must follow the official close"
+
+        # not served: the last traded price is used, and asked again next time
+        for broken in ({"official": None, "raise": False}, {"official": 106.25, "raise": True}):
+            m.clear_reference_cache()
+            served.update(broken)
+            assert read()["premium"] == 104.0, "without an official close the last price is used"
+            served.update(official=106.25)
+            served["raise"] = False
+            assert read()["premium"] == 106.25, "the official close must replace it at the next check"
+        m.clear_reference_cache()
+
     for fn in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18, t19,
                t20, t21, t22, t23, t24, t25, t26, t27, t28, t29, t30, t31, t32, t33, t34, t35,
-               t36, t37, t38, t39, t40, t41, t42, t43, t44, t45):
+               t36, t37, t38, t39, t40, t41, t42, t43, t44, t45, t46):
         fn()
 
     print("\n" + "=" * 74)
