@@ -1448,6 +1448,87 @@ def _restore_last_candles(client, bars):
         return bars
 
 
+# Official daily closes by date, as the broker's daily series serves them; None
+# for an older day it has no bar for.
+_OFFICIAL_CLOSE: dict = {}
+
+
+def _apply_official_closes(client, bars):
+    """Close each COMPLETED day's 15:15 candle at NIFTY's official day close.
+
+    The broker's intraday bars stop at 15:30 with the last traded price; the
+    official close is published after that and is what charting platforms put
+    on the day's last candle. From 07-Dec-2026 the two differ every day (07-Dec
+    25845.65 against 25921.20), and on 11-Dec the RSI script read 31.88 and
+    reversed where the chart showed 33.2 (docs/CUSTOMIZATIONS.md, 2026-12-12).
+
+    Runs after _restore_last_candles. Today's candles are left alone. The
+    official close is always used when the broker serves one, however far it is
+    from the last price (author 2026-12-12). Only when it serves none is the
+    last price kept, with a warning: a slightly different close beats no signal
+    and a missed exit. Never raises."""
+    if bars is None or getattr(bars, "empty", True):
+        return bars
+    try:
+        today = datetime.now(IST).date()
+        last_ts = {}
+        for ts in bars.index:
+            if ts.date() < today:
+                last_ts[ts.date()] = ts              # index is ascending: the last one wins
+        # Only a candle that runs to the session's end may take the day's close.
+        last_ts = {d: ts for d, ts in last_ts.items() if (ts.hour, ts.minute) >= (15, 15)}
+        if not last_ts:
+            return bars
+        missing = sorted(d for d in last_ts if d not in _OFFICIAL_CLOSE)
+        if missing:
+            try:
+                daily = client.history(symbol=UNDERLYING_SYMBOL, exchange=UNDERLYING_SPOT_EXCHANGE,
+                                       interval="D", start_date=missing[0].isoformat(),
+                                       end_date=missing[-1].isoformat())
+                if _is_error_response(daily) or daily is None or getattr(daily, "empty", True):
+                    raise ValueError("no daily candles returned")
+                served = {ts.date(): float(c) for ts, c in zip(daily.index, daily["close"], strict=True)}
+            except Exception as exc:
+                Log.warning(f"[Candles] official daily closes unavailable ({exc}) -- using the last "
+                            f"traded price for {len(missing)} day(s); values may differ from the chart.")
+                served = None
+            if served is not None:
+                for d in missing:
+                    value = served.get(d)
+                    if value is not None and np.isfinite(value) and value > 0:
+                        _OFFICIAL_CLOSE[d] = value
+                    elif d != max(last_ts):
+                        _OFFICIAL_CLOSE[d] = None    # an old gap will not fill: do not ask again
+                    else:
+                        Log.warning(f"[Candles] no official close for {d.strftime('%d-%b')} yet -- using "
+                                    f"the last traded price, will ask again at the next check.")
+        fixed = bars.copy()
+        changed = []
+        for d, ts in last_ts.items():
+            official = _OFFICIAL_CLOSE.get(d)
+            if official is None:
+                continue
+            last = float(fixed.loc[ts, "close"])
+            if abs(official - last) > 1e-6:
+                fixed.loc[ts, "close"] = official
+                fixed.loc[ts, "high"] = max(float(fixed.loc[ts, "high"]), official)
+                fixed.loc[ts, "low"] = min(float(fixed.loc[ts, "low"]), official)
+                if d in missing:
+                    changed.append(f"{d.strftime('%d-%b')} {last:.2f} -> {official:.2f}")
+        if changed:
+            more = f" and {len(changed) - 5} earlier day(s)" if len(changed) > 5 else ""
+            Log.info(f"[Candles] 15:15 candle closed at the official day close: "
+                     f"{', '.join(changed[-5:])}{more}")
+        oldest = min(last_ts)
+        for d in [d for d in _OFFICIAL_CLOSE if d < oldest]:
+            del _OFFICIAL_CLOSE[d]                   # bounded: only the window in use
+        return fixed
+    except Exception as exc:
+        Log.warning(f"[Candles] could not apply the official daily closes ({exc}) -- "
+                    f"using the last traded prices.")
+        return bars
+
+
 def _get_hamacd_signal(client, require_fresh_by: Optional[datetime] = None):
     """Fetch client.history(interval="2h") for NIFTY spot, unconditionally
     drop the still-forming last bar, build Heikin Ashi over the closed bars
@@ -1487,6 +1568,8 @@ def _get_hamacd_signal(client, require_fresh_by: Optional[datetime] = None):
     # Before anything reads them: each completed day's last candle as it
     # really closed, not with the next morning's pre-open folded in.
     bars = _restore_last_candles(client, bars)
+    # Then closed at the official day close, as the chart shows it.
+    bars = _apply_official_closes(client, bars)
     if len(bars) >= 2:
         bars = bars.iloc[:-1]
     if bars.empty:

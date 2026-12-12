@@ -2339,6 +2339,51 @@ each completed day's last candle from that day's 1m bars before computing.
 The 15:31 same-day check is not a valid test of this: the candle only
 changes the next morning.
 
+## NIFTY's day close: intraday candles end on the last price, not the official close (2026-12-12)
+
+Found from a chart comparison. On 11-Dec-2026 the RSI LEAPS script logged RSI
+31.88 on the 10:15 candle and reversed PE to CE; the chart showed about 33. The
+RSI formula was right. The 15:15 candles of earlier days had the wrong close.
+
+Intraday history (1m, 1h, 2h) stops at 15:30 with the last traded price. The
+official close is published later and only the daily (`D`) series has it.
+Charting platforms put the official close on the day's last candle.
+
+| Period in the 1m data | 15:15 to 15:28 | 15:29 bar |
+|---|---|---|
+| Up to 31-Jul-2026 | normal ticks | last price, differs from the official close by up to 0.18% |
+| 03-Aug to 04-Dec-2026 | price frozen | official close, except 23-Nov, 30-Nov and 03-Dec |
+| From 07-Dec-2026 | normal ticks | last price, differs by up to 0.29% |
+
+So the 2026-11-05 section above, which calls the 1m 15:29 close correct, held
+only for the middle period.
+
+- **Fix in both LEAPS scripts:** `_apply_official_closes`, called right after
+  `_restore_last_candles`. Each completed day's 15:15 candle takes the daily
+  close, cached per day (one extra `D` call, 0.5s). Today's candles are never
+  changed. If the daily close is missing the last price is kept, with a warning.
+- **The official close is always used** when the broker serves one, however far
+  it is from the last price (user rule, 2026-12-12). On 30-Nov it is 26150.55,
+  179 points above the last price. The compared chart appears to show the last
+  price that day, so its RSI can differ slightly: 56.66 against 56.70 after the
+  last 11-Dec candle.
+- **Replay of the real signal code** on broker history, old against new: RSI,
+  17-Aug to 11-Dec, 480 checks, only the two 11-Dec reversals change (both
+  gone). HA-MACD, 11-Nov to 11-Dec, 66 checks, no side changes.
+- **Both OI scripts** (`Nifty_OI_Positional_MonthlySell_1`,
+  `Nifty_OI_WeeklyBuy_MonthlySell_1`): the previous close of the morning gap test
+  (0.5% limit) is now the official one (`_official_day_close`); the log label
+  reads `11-Dec official`. From 08-Dec to 11-Dec the gap had been off by up to
+  0.29 points, with the same reference mode on all four days. If no official
+  close is served, the last price is used with a `[Close]` warning. Their OPTION
+  references (premium and OI of each strike) still come from intraday candles.
+- Not yet observed: whether yesterday's daily bar is already served at 09:31.
+  It was correct at 10:55 on 05-Nov.
+- Tests: `test/test_leaps_last_candle.py`, `test/test_oi_positional_strategy.py`
+  and `strategies/test/test_oi_weekly_monthly_simulation.py`.
+
+**Rule:** take a previous day's close from the daily series.
+
 ## Shoonya option chain is slow: size client timeouts from measurements (2026-11-05)
 
 **What went wrong.** The hedge fix above widened the hedge's option chain

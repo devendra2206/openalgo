@@ -2191,13 +2191,17 @@ class _OneMinuteHistoryClient:
     """history() only, returning the given 1m bars the way the SDK does
     (tz-aware IST index, lowercase OHLC)."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, daily=None):
         self.rows = rows
+        self.daily = daily or {}             # date string -> official close
         self.calls = []
 
     def history(self, symbol, exchange, interval, start_date, end_date):
         import pandas as pd
         self.calls.append((symbol, exchange, interval, start_date, end_date))
+        if interval == "D":
+            return pd.DataFrame({"close": list(self.daily.values())},
+                                index=pd.DatetimeIndex(list(self.daily)))
         idx = pd.DatetimeIndex([pd.Timestamp(ts).tz_localize("Asia/Kolkata") for ts, _ in self.rows])
         closes = [c for _, c in self.rows]
         return pd.DataFrame({"open": closes, "high": closes, "low": closes, "close": closes}, index=idx)
@@ -2217,6 +2221,16 @@ def test_previous_close_is_the_1m_15_29_close_not_a_preopen_folded_candle(script
     assert got["close"] == 23960.60
     assert got["date"] == date(2026, 11, 4)
     assert got["label"] == "04-Nov 15:29"
+
+
+def test_previous_close_is_the_official_close_when_served(script_module):
+    """07-Dec-2026: last price 25845.65, official close 25921.20 (the chart's)."""
+    from datetime import date
+    client = _OneMinuteHistoryClient([("2026-12-07 15:29:00", 25845.65)], daily={"2026-12-07": 25921.20})
+    got = script_module.fetch_previous_session_close(client, date(2026, 12, 7))
+    assert got["close"] == 25921.20
+    assert got["label"] == "07-Dec official"
+    assert got["date"] == date(2026, 12, 7)
 
 
 def test_previous_close_after_a_holiday_is_the_last_real_session(script_module):

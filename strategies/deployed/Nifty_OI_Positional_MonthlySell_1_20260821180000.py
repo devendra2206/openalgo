@@ -1547,6 +1547,24 @@ def _cycle_next_trading_day(d) -> "datetime.date":
     return _next_trading_day(d)
 
 
+def _official_day_close(client, day) -> Optional[float]:
+    """NIFTY's official close of `day`, from the broker's daily series.
+
+    Intraday candles stop at 15:30 with the last traded price, which is not the
+    official close: from 07-Dec-2026 the two differ every day, by up to 76
+    points (docs/CUSTOMIZATIONS.md, 2026-12-12). None if not served."""
+    try:
+        daily = client.history(symbol=UNDERLYING_SYMBOL, exchange=UNDERLYING_SPOT_EXCHANGE,
+                               interval="D", start_date=day.isoformat(), end_date=day.isoformat())
+        if _is_error_response(daily) or daily is None or getattr(daily, "empty", True):
+            return None
+        closes = [float(c) for ts, c in zip(daily.index, daily["close"], strict=True) if ts.date() == day]
+    except Exception as exc:
+        Log.warning(f"history() (official close, D) failed for {UNDERLYING_SYMBOL}: {exc}")
+        return None
+    return closes[-1] if closes and 0 < closes[-1] < float("inf") else None
+
+
 def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
     """NIFTY's closing price for `prev_day`, for the 09:31 gap test.
 
@@ -1558,8 +1576,8 @@ def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
     so it always measured spot against the same morning's pre-open price:
     04-Nov logged +0.73% for a true +0.46%, 05-Nov -0.148% for a true
     +1.54%, and each day took the wrong reference mode. In the 1m series the
-    pre-open is its own bar dated the new day, and the last bar of the
-    previous day (15:29) carries the official close.
+    pre-open is its own bar dated the new day. The day's official close
+    (_official_day_close) replaces the last bar's price whenever it is served.
 
     Returns {"close", "timestamp"} or None on any failure -- the caller
     retries next cycle, never guesses."""
@@ -1584,8 +1602,13 @@ def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
                     f"{config.market_close.strftime('%H:%M')}")
         return None
     last_ts = day_bars.index[-1]
-    return {"close": float(day_bars.iloc[-1]["close"]), "timestamp": str(last_ts),
-            "label": last_ts.strftime("%d-%b %H:%M")}
+    official = _official_day_close(client, last_ts.date())
+    if official is None:
+        Log.warning(f"[Close] no official close for {last_ts.strftime('%d-%b')} -- using its last "
+                    f"traded price.")
+    close = float(day_bars.iloc[-1]["close"]) if official is None else official
+    label = last_ts.strftime("%d-%b %H:%M") if official is None else f"{last_ts.strftime('%d-%b')} official"
+    return {"close": close, "timestamp": str(last_ts), "label": label}
 
 
 def _weekday_previous_day(today) -> "datetime.date":

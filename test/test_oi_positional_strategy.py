@@ -1096,10 +1096,15 @@ def main():
         class C:
             def history(self, **k):
                 asked.append((k["interval"], k["start_date"], k["end_date"]))
-                return one_min
+                return daily if k["interval"] == "D" else one_min
+        daily = pd.DataFrame({"close": [23955.0]}, index=pd.DatetimeIndex(["2026-11-04"]))
+        r = m.fetch_previous_session_close(C(), date(2026, 11, 4))
+        assert r["close"] == 23955.0 and r["label"] == "04-Nov official", f"official close first, got {r}"
+        asked.clear()
+        daily = daily.iloc[:0]          # none served: the day's own last bar, never the pre-open
         r = m.fetch_previous_session_close(C(), date(2026, 11, 4))
         assert r and r["close"] == 23960.6, f"must be 04-Nov's own last bar, got {r}"
-        assert asked == [("1m", "2026-11-04", "2026-11-04")], asked
+        assert asked == [("1m", "2026-11-04", "2026-11-04"), ("D", "2026-11-04", "2026-11-04")], asked
 
         # end to end: 09:31 on 05-Nov with spot 24340 -> +1.58%, a GAP day
         eng = types.SimpleNamespace(state=m.StrategyState(), client=C(), _gap_wait_day="",

@@ -209,7 +209,7 @@ def run_for(label, m):
         cfg = m.config   # 7 days x 7 bars = 49 closed bars; MACD needs slow + signal + 2 = 37
         with Clock(m, _dt.datetime(2026, 11, 5, 10, 17)):
             if label == "RSI":
-                cur, prev, key = m._get_rsi_signal(c)
+                cur, prev, key, _ = m._get_rsi_signal(c)
                 closed = truth.iloc[:-1]["close"].to_numpy(float)
                 want = np.asarray(m.ta.rsi(closed, cfg.rsi_period))
                 assert key.startswith("2026-11-05 09:15"), key
@@ -227,7 +227,128 @@ def run_for(label, m):
                 assert abs(sv - float(np.asarray(sl)[-1])) < 1e-9, (sv, np.asarray(sl)[-1])
         assert [x[0] for x in c.calls].count("1m") == 1, c.calls
 
-    for fn in (t1, t2, t3, t4, t5):
+    def closing_shape():
+        """07/08-Dec-2026 as served: the last price, not the official close."""
+        bars = frame(m, [
+            ("2026-12-07 14:15", 25800.0, 25850.0, 25790.0, 25840.0),
+            ("2026-12-07 15:15", 25840.0, 25856.05, 25833.40, 25845.65),
+            ("2026-12-08 14:15", 25900.0, 25940.0, 25890.0, 25930.0),
+            ("2026-12-08 15:15", 25930.0, 25940.0, 25920.0, 25931.25),
+            ("2026-12-09 09:15", 25937.9, 25960.0, 25930.0, 25950.0),
+        ])
+        daily = frame(m, [("2026-12-07 00:00", 25726.9, 25921.2, 25677.0, 25921.20),
+                          ("2026-12-08 00:00", 25885.15, 26142.05, 25873.95, 25935.35),
+                          ("2026-12-09 00:00", 25937.9, 26041.85, 25840.2, 11111.0)])
+        return bars, daily
+
+    def official(client, bars, when=_dt.datetime(2026, 12, 9, 10, 17)):
+        lines = []
+        h = logging.Handler()
+        h.emit = lambda r: lines.append(r.getMessage())
+        m.Log.logger.addHandler(h)
+        try:
+            with Clock(m, when):
+                return m._apply_official_closes(client, bars), lines
+        finally:
+            m.Log.logger.removeHandler(h)
+
+    def clear():
+        m._OFFICIAL_CLOSE.clear()
+
+    @case(f"[{label}] each completed day's 15:15 candle takes the official close; today does not")
+    def t6():
+        clear()
+        bars, daily = closing_shape()
+        before = bars.copy()
+        c = Client({"D": daily})
+        out, _ = official(c, bars)
+        row = out.loc[ist(m, "2026-12-07 15:15")]
+        assert (row["high"], row["low"], row["close"]) == (25921.20, 25833.40, 25921.20), row.to_dict()
+        assert out.loc[ist(m, "2026-12-08 15:15"), "close"] == 25935.35
+        for t in ("2026-12-07 14:15", "2026-12-08 14:15", "2026-12-09 09:15"):
+            assert out.loc[ist(m, t)].equals(before.loc[ist(m, t)]), t
+        assert bars.equals(before), "the caller's frame must not be mutated"
+        out2, _ = official(c, bars)
+        assert out2.equals(out) and c.calls == [("D", "2026-12-07", "2026-12-08")], c.calls
+        # 15:20 on 08-Dec: that day's own 15:15 candle is still today's
+        clear()
+        out, _ = official(Client({"D": daily}), bars.iloc[:4], _dt.datetime(2026, 12, 8, 15, 20))
+        assert out.loc[ist(m, "2026-12-08 15:15"), "close"] == 25931.25, "today's candle must not change"
+        assert out.loc[ist(m, "2026-12-07 15:15"), "close"] == 25921.20
+
+    @case(f"[{label}] the official close is used however far it is from the last price")
+    def t7():
+        clear()
+        bars, daily = closing_shape()
+        daily.iloc[0, 3] = 26350.0                    # about 2% away
+        out, _ = official(Client({"D": daily}), bars)
+        assert out.loc[ist(m, "2026-12-07 15:15"), "close"] == 26350.0
+
+    @case(f"[{label}] daily failure keeps the last prices, warns, and asks again next check")
+    def t8():
+        clear()
+        bars, daily = closing_shape()
+        out, lines = official(Client({}), bars)       # no "D" series: history() raises
+        assert out.equals(bars) and any("official daily closes unavailable" in x for x in lines), lines
+        out, _ = official(Client({"D": {"status": "error", "message": "x"}}), bars)
+        assert out.equals(bars) and not m._OFFICIAL_CLOSE
+        out, _ = official(Client({"D": daily}), bars)
+        assert out.loc[ist(m, "2026-12-07 15:15"), "close"] == 25921.20
+
+    @case(f"[{label}] yesterday's close not published yet is asked for again")
+    def t9():
+        clear()
+        bars, daily = closing_shape()
+        _, lines = official(Client({"D": daily.iloc[:1]}), bars)
+        assert any("no official close for 08-Dec yet" in x for x in lines), lines
+        out, _ = official(Client({"D": daily}), bars)
+        assert out.loc[ist(m, "2026-12-08 15:15"), "close"] == 25935.35
+
+    @case(f"[{label}] a day whose 15:15 candle is missing does not get the day close at 14:15")
+    def t10():
+        clear()
+        bars, daily = closing_shape()
+        bars = bars.drop(ist(m, "2026-12-07 15:15"))
+        out, _ = official(Client({"D": daily}), bars)
+        assert out.loc[ist(m, "2026-12-07 14:15"), "close"] == 25840.0
+
+    @case(f"[{label}] the real signal function reads the official close")
+    def t11():
+        clear()
+        m._LAST_CANDLE_FIX.clear()
+        rng = np.random.default_rng(3)
+        days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-11-30", "2026-12-08")]
+        rows, price = [], 25800.0
+        for d in days:
+            for hh in range(9, 16):
+                o = price
+                price += rng.normal(0, 40)
+                rows.append((f"{d} {hh:02d}:15", o, max(o, price) + 5, min(o, price) - 5, price))
+        rows += [("2026-12-09 09:15", price, price + 9, price - 9, price + 4),
+                 ("2026-12-09 10:15", price, price + 9, price - 9, price + 4)]      # forming
+        bars = frame(m, rows)
+        one = bars[(bars.index.hour == 15)]
+        daily = one.copy()
+        daily.index = daily.index.normalize()
+        daily["close"] += 60.0
+        c = Client({"1m": one, "D": daily, m.config.intraday_interval: bars})
+        truth = bars.iloc[:-1].copy()
+        t = truth.index[truth.index.hour == 15]
+        truth.loc[t, "close"] += 60.0
+        truth.loc[t, "high"] = truth.loc[t, ["high", "close"]].max(axis=1)
+        with Clock(m, _dt.datetime(2026, 12, 9, 10, 17)):
+            got = (m._get_rsi_signal if label == "RSI" else m._get_hamacd_signal)(c)
+        cfg = m.config
+        if label == "RSI":
+            want = np.asarray(m.ta.rsi(truth["close"].to_numpy(float), cfg.rsi_period))
+            assert abs(got[0] - want[-1]) < 1e-9 and abs(got[1] - want[-2]) < 1e-9, (got, want[-2:])
+        else:
+            o, h, lo, cl = (truth[k].to_numpy(float) for k in ("open", "high", "low", "close"))
+            basis = m._heikin_ashi(o, h, lo, cl)[1] if cfg.macd_on_ha_close else cl
+            ml, sl, _ = m.ta.macd(basis, cfg.macd_fast, cfg.macd_slow, cfg.macd_signal)
+            assert abs(got[1] - ml[-1]) < 1e-9 and abs(got[2] - sl[-1]) < 1e-9, (got, ml[-1], sl[-1])
+
+    for fn in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11):
         fn()
 
 

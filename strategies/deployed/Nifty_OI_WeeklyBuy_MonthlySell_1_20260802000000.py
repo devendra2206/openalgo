@@ -1595,6 +1595,24 @@ def _current_candle_boundary(interval_minutes: int) -> datetime:
     return midnight + timedelta(minutes=bucket_start_minutes)
 
 
+def _official_day_close(client, day) -> Optional[float]:
+    """NIFTY's official close of `day`, from the broker's daily series.
+
+    Intraday candles stop at 15:30 with the last traded price, which is not the
+    official close: from 07-Dec-2026 the two differ every day, by up to 76
+    points (docs/CUSTOMIZATIONS.md, 2026-12-12). None if not served."""
+    try:
+        daily = client.history(symbol=UNDERLYING_SYMBOL, exchange=UNDERLYING_SPOT_EXCHANGE,
+                               interval="D", start_date=day.isoformat(), end_date=day.isoformat())
+        if _is_error_response(daily) or daily is None or getattr(daily, "empty", True):
+            return None
+        closes = [float(c) for ts, c in zip(daily.index, daily["close"], strict=True) if ts.date() == day]
+    except Exception as exc:
+        Log.warning(f"history() (official close, D) failed for {UNDERLYING_SYMBOL}: {exc}")
+        return None
+    return closes[-1] if closes and 0 < closes[-1] < float("inf") else None
+
+
 def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
     """NIFTY's real close of the last regular session on or before
     `prev_day`, for the 09:30 gap test.
@@ -1604,8 +1622,8 @@ def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
     intraday candle for every interval above 1m (docs/CUSTOMIZATIONS.md,
     2026-11-05), so the 5m 15:25 candle read at 09:30 closes at that
     morning's pre-open price and the gap comes out near zero. In the 1m
-    series the pre-open is its own bar dated the new day, and the previous
-    day's 15:29 bar carries the real close.
+    series the pre-open is its own bar dated the new day. The day's official
+    close (_official_day_close) replaces the 15:29 price whenever it is served.
 
     The last bar at or before 15:30 on any day up to `prev_day`, looking
     back a week: resolve_previous_trading_day() skips weekends only, so
@@ -1636,8 +1654,13 @@ def fetch_previous_session_close(client, prev_day) -> Optional[dict]:
         Log.warning(f"No 1m {UNDERLYING_SYMBOL} candle at or before {prev_day} 15:30")
         return None
     last_ts = day_bars.index[-1]
-    return {"close": float(day_bars.iloc[-1]["close"]), "date": last_ts.date(), "timestamp": str(last_ts),
-            "label": last_ts.strftime("%d-%b %H:%M")}
+    official = _official_day_close(client, last_ts.date())
+    if official is None:
+        Log.warning(f"[Close] no official close for {last_ts.strftime('%d-%b')} -- using its last "
+                    f"traded price.")
+    close = float(day_bars.iloc[-1]["close"]) if official is None else official
+    label = last_ts.strftime("%d-%b %H:%M") if official is None else f"{last_ts.strftime('%d-%b')} official"
+    return {"close": close, "date": last_ts.date(), "timestamp": str(last_ts), "label": label}
 
 
 def minute_stop_check_bg(side, is_short: bool, sl_pct: float, exit_fn) -> None:
