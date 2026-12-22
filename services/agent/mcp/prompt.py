@@ -40,6 +40,12 @@ _RULES = """
   and sql, one SELECT over the table result, instead of reading every page.
 - If a server fails, say the source is unavailable right now and answer from
   the broker tools where you can. Do not retry it more than once.
+- Media a server returns as media (an image or audio block, a media link)
+  shows in the chat by itself, and the answer's note says so. An address in
+  an answer's text shows nothing: when it is the output the operator asked
+  for, call show_media with it. Never show an example, a sample or a
+  thumbnail. Say something is on screen only when the note or show_media
+  says it is.
 """
 
 
@@ -62,6 +68,25 @@ def _sentence(text: str) -> str:
     return f"{text}." if text else ""
 
 
+_NEEDS_SIGN_IN = (
+    " It needs the operator to sign in first and answers nothing until then; a call shows "
+    "them the sign-in."
+)
+
+
+def _needs_sign_in(spec: McpServerSpec) -> bool:
+    """Whether a connector that signs in holds no working sign-in now."""
+    if not spec.oauth:
+        return False
+    from services.agent.mcp import oauth
+
+    try:
+        state = oauth.on_hub(oauth.auth_state, spec.key, spec.url)
+    except Exception:
+        return False
+    return state in (oauth.STATE_NEEDS_SIGN_IN, oauth.STATE_EXPIRED)
+
+
 def _server_line(spec: McpServerSpec) -> str:
     """One bullet describing one server.
 
@@ -69,7 +94,7 @@ def _server_line(spec: McpServerSpec) -> str:
         spec: The server.
 
     Returns:
-        ``- key (title): use for ... caveats``.
+        ``- key (title): use for ... caveats``, and whether it needs a sign-in.
     """
     purpose = _sentence(spec.use_for) or _sentence(spec.description)
     line = f"- {spec.key} ({spec.title})"
@@ -78,6 +103,8 @@ def _server_line(spec: McpServerSpec) -> str:
     caveats = _sentence(spec.caveats)
     if caveats:
         line += f" {caveats}"
+    if _needs_sign_in(spec):
+        line += _NEEDS_SIGN_IN
     return line
 
 

@@ -11,7 +11,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import type { ChatMessage } from '@/api/agent'
+import type { ChatMessage, InboxItem } from '@/api/agent'
 import { sumUsage } from '@/components/agent/UsageBadge'
 import { hydrateMessages } from './hydrate'
 import { OPENUI_VIZ } from './viz'
@@ -50,6 +50,38 @@ describe('hydrateMessages', () => {
 
     expect(quick.quickModel).toBe('Claude Haiku 5.5')
     expect(chosen.quickModel).toBeNull()
+  })
+
+  it('names the backup model that answered for the engine, and why', () => {
+    const [backup] = hydrateMessages([
+      storedMessage({
+        notices: [
+          { type: 'backup_model', model: 'GPT Test', reason: 'Claude Code is signed out.' },
+        ],
+      }),
+    ])
+    const [engine] = hydrateMessages([storedMessage({ id: 2 })])
+
+    expect(backup.backup).toEqual({ model: 'GPT Test', reason: 'Claude Code is signed out.' })
+    expect(engine.backup).toBeNull()
+  })
+
+  it('keeps the questions a stored turn asked', () => {
+    const [message] = hydrateMessages([
+      storedMessage({
+        notices: [
+          {
+            type: 'question',
+            id: 'q_1',
+            questions: [{ question: 'Which expiry?', options: [{ label: 'Weekly' }] }],
+          },
+        ],
+      }),
+    ])
+
+    expect(message.questions).toEqual([
+      { id: 'q_1', questions: [{ question: 'Which expiry?', options: [{ label: 'Weekly' }] }] },
+    ])
   })
 
   it('carries a stored turn usage onto the message and into the total', () => {
@@ -153,23 +185,39 @@ describe('hydrateMessages', () => {
     const [message] = hydrateMessages([
       storedMessage({
         content: 'Here is the position book.',
-        tools: [{ id: 'call-1', name: 'get_positions', args: { exchange: 'NSE' }, ok: true }],
+        tools: [
+          { id: 'call-1', name: 'get_positions', args: { exchange: 'NSE' }, ok: true },
+          {
+            id: 'call-2',
+            name: 'save_flow',
+            args: {},
+            ok: true,
+            writes: true,
+            failed: true,
+            reason: 'The flow could not be written.',
+          },
+        ],
         notices: [
           { type: 'notice', level: 'warning', message: 'Trading is disabled.' },
           { type: 'error', message: 'The provider timed out.', kind: 'provider' },
-          { type: 'ui', content: 'root = Card([])' },
+          { type: 'ui', content: 'root = Col([])' },
         ],
       }),
     ])
 
     expect(message.role).toBe('assistant')
     expect(message.content).toBe('Here is the position book.')
-    expect(message.tools).toHaveLength(1)
+    expect(message.tools).toHaveLength(2)
     expect(message.tools[0].ok).toBe(true)
+    expect(message.tools.map((tool) => tool.writes)).toEqual([undefined, true])
+    expect(message.tools.map((tool) => [tool.failed, tool.reason])).toEqual([
+      [undefined, undefined],
+      [true, 'The flow could not be written.'],
+    ])
     expect(message.viz).toEqual([
       {
         kind: OPENUI_VIZ,
-        spec: { markup: 'root = Card([])' },
+        spec: { markup: 'root = Col([])' },
         title: '',
         source: '',
         at: 'Here is the position book.'.length,
@@ -180,6 +228,47 @@ describe('hydrateMessages', () => {
       { level: 'error', message: 'The provider timed out.' },
     ])
     expect(message.streaming).toBe(false)
+  })
+
+  it('keeps a stored step that ran nothing grey after a reload', () => {
+    const [message] = hydrateMessages([
+      storedMessage({
+        tools: [
+          { id: 'a', name: 'read_ui_guide', ok: false, misnamed: true, result: 'Nothing ran.' },
+          { id: 'b', name: 'get_depth', ok: false, loaded: true, result: '{}' },
+          { id: 'c', name: 'get_quote', ok: false, result: 'Refused.' },
+          { id: 'd', name: 'place_order', ok: false, declined: true, result: 'Declined.' },
+        ],
+      }),
+    ])
+
+    expect(message.tools.map((tool) => [tool.misnamed, tool.loaded, tool.declined])).toEqual([
+      [true, undefined, undefined],
+      [undefined, true, undefined],
+      [undefined, undefined, undefined],
+      [undefined, undefined, true],
+    ])
+  })
+
+  it('restores each stored view in the order it was drawn, with the values picked in it', () => {
+    const [message] = hydrateMessages([
+      storedMessage({
+        content: 'Two views.',
+        notices: [
+          { type: 'ui', content: 'root = Col([a])', view: 'aaaaaaaaaaaa', state: { $tf: '5m' } },
+          { type: 'viz', kind: 'plotly', spec: {}, title: '', source: '' },
+          { type: 'ui', content: 'root = Col([b])', view: 'bbbbbbbbbbbb' },
+        ],
+      }),
+    ])
+
+    expect(message.viz.map((entry) => entry.kind)).toEqual([OPENUI_VIZ, 'plotly', OPENUI_VIZ])
+    expect(message.viz[0].spec).toEqual({
+      markup: 'root = Col([a])',
+      view: 'aaaaaaaaaaaa',
+      state: { $tf: '5m' },
+    })
+    expect(message.viz[2].spec).toEqual({ markup: 'root = Col([b])', view: 'bbbbbbbbbbbb' })
   })
 
   it('restores a stored chart as the same item the live frame produced', () => {
@@ -198,7 +287,7 @@ describe('hydrateMessages', () => {
             title: 'NIFTY 08SEP26 open interest by strike',
             source: 'option_chain_service',
           },
-          { type: 'ui', content: 'root = Card([])' },
+          { type: 'ui', content: 'root = Col([])' },
         ],
       }),
     ])
@@ -262,7 +351,55 @@ describe('hydrateMessages', () => {
       runId: 'run-1',
       sessionId: 'session-1',
       requirements: confirm.requirements,
+      level: null,
     })
+  })
+
+  it('offers a confirmation again only while its approval is open, wherever it sits', () => {
+    const confirm = {
+      type: 'confirm' as const,
+      run_id: 'run-1',
+      session_id: 'session-1',
+      requirements: [],
+    }
+    const open = {
+      kind: 'approval',
+      run_id: 'run-1',
+      card: { source: 'api' },
+    } as unknown as InboxItem
+    const rows = [
+      storedMessage({ id: 1, notices: [confirm] }),
+      storedMessage({ id: 2, content: 'A report.' }),
+    ]
+
+    expect(hydrateMessages(rows, [open])[0].pending?.runId).toBe('run-1')
+    expect(hydrateMessages(rows.slice(0, 1), [])[0].pending).toBeNull()
+    expect(hydrateMessages(rows, [{ ...open, card: { source: 'engine' } }])[0].pending).toBeNull()
+  })
+
+  it("reads a routine's report: its routine, time and run, and the question it asked", () => {
+    const [report] = hydrateMessages([
+      storedMessage({
+        content: 'NIFTY gapped up 1.2%.',
+        notices: [
+          {
+            type: 'report',
+            routine_id: 4,
+            routine: 'Gap scan',
+            run_id: 9,
+            run_chat: 31,
+            at: '2026-12-07T03:51:10+00:00',
+            question: 'Widen the band to 3%?',
+            item: 'run-9',
+          },
+        ],
+      }),
+    ])
+
+    expect(report.report).toMatchObject({ routine: 'Gap scan', runId: 9, runChat: 31 })
+    expect(report.questions).toEqual([
+      { id: 'run-9', questions: [{ question: 'Widen the band to 3%?', options: [] }] },
+    ])
   })
 
   it('survives a row whose sidecar is missing fields', () => {
@@ -295,6 +432,7 @@ describe('hydrateMessages', () => {
             items: [
               { name: 'chart.png', kind: 'image', mime: 'image/png', size: 2584, digest: 'bd42' },
               { name: 'book.csv', kind: 'text', mime: 'text/plain', size: 30, digest: 'cb01' },
+              { name: 'q3.pdf', kind: 'pdf', mime: 'application/pdf', size: 900, digest: 'aa01' },
             ],
           },
         ],
@@ -306,6 +444,7 @@ describe('hydrateMessages', () => {
     expect(message.attachments).toEqual([
       { name: 'chart.png', kind: 'image', mime: 'image/png', size: 2584 },
       { name: 'book.csv', kind: 'text', mime: 'text/plain', size: 30 },
+      { name: 'q3.pdf', kind: 'pdf', mime: 'application/pdf', size: 900 },
     ])
     expect(message.content).toBe('What is wrong with this chart?')
   })
@@ -388,6 +527,8 @@ describe('hydrateMessages engine requests', () => {
           summary: 'Buy 1 SBIN on NSE at market (MIS).',
           missing: [],
           expires_at: 1_800_000_300,
+          paper: false,
+          level: null,
         },
         outcome: { status: 'ended' },
         at: 'Placing it.'.length,
@@ -459,6 +600,8 @@ describe('hydrateMessages engine requests', () => {
       summary: '',
       missing: ['arguments'],
       expires_at: 0,
+      paper: false,
+      level: null,
     })
   })
 

@@ -4,9 +4,15 @@ import userEvent from '@testing-library/user-event'
 import type { ReactElement } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineRequest } from '@/api/agent'
-import type { AgentEngineRequest, EngineRequestOutcome } from '@/lib/agent/engineRequests'
+import {
+  type AgentEngineRequest,
+  type EngineRequestOutcome,
+  readEngineRequest,
+  withResolution,
+} from '@/lib/agent/engineRequests'
 import { createAgentMessage } from '@/lib/agent/useAgentStream'
 import type { AppMode } from '@/stores/themeStore'
+import { darkVariantSelector } from '@/test/darkVariant'
 import { customConnector, listingOf } from '@/test/mcpFixtures'
 import { EngineRequestCard } from './EngineRequestCard'
 import { Message } from './Message'
@@ -48,6 +54,8 @@ function engineRequest(
       summary: SUMMARY,
       missing: [],
       expires_at: Date.now() / 1000 + 300,
+      paper: false,
+      level: null,
       ...overrides,
     },
     outcome,
@@ -171,6 +179,16 @@ describe('the engine request card', () => {
     expect(screen.getByText(LIVE_WARNING)).toBeInTheDocument()
   })
 
+  it('says the order of a paper bot goes to the sandbox, not the broker, on a live platform', () => {
+    theme.appMode = 'live'
+    renderCard(engineRequest({ paper: true }))
+
+    expect(screen.queryByText(LIVE_WARNING)).toBeNull()
+    expect(
+      screen.getByText('This bot trades on paper. An approved order goes to the sandbox.')
+    ).toBeInTheDocument()
+  })
+
   it('does not warn in analyzer mode', () => {
     theme.appMode = 'analyzer'
     renderCard(engineRequest())
@@ -239,10 +257,20 @@ describe('the engine request card', () => {
 
   it.each([
     ['allow', 'user', 'Approved. The result follows below.'],
+    [
+      'allow',
+      'routine',
+      'Approved by its routine, which trades on its own. The result follows below.',
+    ],
     ['deny', 'user', 'Rejected.'],
     ['deny', 'timeout', 'Expired after five minutes without an answer.'],
     ['deny', 'disconnect', 'Declined because the page closed.'],
     ['deny', 'turn_end', 'Declined because the reply ended.'],
+    [
+      'deny',
+      'asked',
+      'Declined because the bot asked you a question first: your answer may change it.',
+    ],
   ] as const)('reads %s from %s as a plain sentence, with no buttons', (decision, source, sentence) => {
     renderCard(engineRequest({}, { status: 'resolved', decision, source }))
 
@@ -263,6 +291,190 @@ describe('the engine request card', () => {
 
     expect(screen.getByText('Expired.')).toBeInTheDocument()
     expect(screen.queryByRole('button')).toBeNull()
+  })
+})
+
+describe('a routine request from an engine', () => {
+  const CODE = "print('the close')\n"
+  const ORDERS_ON = 'Its code places orders without asking you: Places orders is on.'
+
+  function codeRequest(): AgentEngineRequest {
+    return engineRequest({
+      kind: 'confirmation',
+      tool: 'routine_code',
+      args: {
+        code: CODE,
+        routine: 0,
+        name: 'Close report',
+        task: '',
+        kind: 'code',
+        when: 'weekdays at 15:35',
+        event: '',
+        time_limit: 60,
+      },
+      summary: 'Save a new code routine: Close report.',
+    })
+  }
+
+  it('ends when the bot asks the trader a question while it waits', () => {
+    const waiting = codeRequest()
+
+    const [ended] = withResolution([waiting], {
+      request_id: waiting.request.request_id,
+      decision: 'deny',
+      source: 'asked',
+    })
+
+    expect(ended.outcome).toEqual({ status: 'resolved', decision: 'deny', source: 'asked' })
+  })
+
+  it('keeps its kind when it is read from the stream, and an unknown kind reads as an order', () => {
+    expect(readEngineRequest({ kind: 'confirmation' }).kind).toBe('confirmation')
+    expect(readEngineRequest({ kind: 'something new' }).kind).toBe('order')
+  })
+
+  it('shows the whole code, its kind, schedule and orders exactly as the API card does', async () => {
+    const user = userEvent.setup()
+    client.post.mockResolvedValue({ data: { status: 'success', decision: 'allow' } })
+    renderCard(codeRequest())
+
+    expect(screen.getByText('Save a new code routine: Close report')).toBeInTheDocument()
+    expect(screen.getByText('The whole code, 1 line:')).toBeInTheDocument()
+    expect(screen.getByText("print('the close')")).toBeInTheDocument()
+    expect(screen.getByText('Code')).toBeInTheDocument()
+    expect(screen.getByText('weekdays at 15:35')).toBeInTheDocument()
+    expect(screen.getByText('60 seconds')).toBeInTheDocument()
+    expect(screen.getByText(/It places no orders/)).toBeInTheDocument()
+    expect(screen.queryByText('Save a new code routine: Close report.')).toBeNull()
+    expect(screen.queryByText('routine_code')).toBeNull()
+    expect(screen.queryByText(LIVE_WARNING)).toBeNull()
+
+    await user.click(approve())
+
+    expect(client.post).toHaveBeenCalledWith(ROUTE, { decision: 'allow' })
+  })
+
+  it('shows a resume with the routine as stored and the orders it places', () => {
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'routine_resume',
+        args: {
+          routine: 3,
+          name: 'Desk',
+          kind: 'code',
+          when: 'Weekdays at 09:20 IST',
+          orders: ORDERS_ON,
+        },
+        summary: 'Resume routine #3: Desk.',
+      })
+    )
+
+    expect(screen.getByText('Resume routine #3: Desk')).toBeInTheDocument()
+    expect(screen.getByText('Weekdays at 09:20 IST')).toBeInTheDocument()
+    expect(screen.getByText(ORDERS_ON)).toBeInTheDocument()
+    expect(screen.queryByText(LIVE_WARNING)).toBeNull()
+  })
+
+  it('shows a delete with the routine as stored and its bot, under its own headline', () => {
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'routine_delete',
+        args: {
+          routine: 5,
+          name: 'NHPC quote',
+          bot: 'mossbot',
+          kind: 'ai',
+          when: 'Weekdays at 09:20 IST',
+          task: 'Quote NHPC',
+        },
+        summary: 'Delete routine #5: NHPC quote.',
+      })
+    )
+
+    expect(screen.getByText('Delete routine #5: NHPC quote')).toBeInTheDocument()
+    expect(screen.queryByText('Delete routine #5: NHPC quote.')).toBeNull()
+    expect(screen.getByText('mossbot')).toBeInTheDocument()
+    expect(screen.getByText(/its run history goes with it/)).toBeInTheDocument()
+    expect(screen.queryByText(LIVE_WARNING)).toBeNull()
+  })
+})
+
+describe('the engine request card in Analyzer mode', () => {
+  const WAITING = 'This turn is waiting for your approval.'
+
+  function renderSave() {
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'save_python_strategy',
+        args: { filename: 'ema', description: '', source: 'print(1)\n', hidden: [] },
+        summary: 'Save the Python strategy ema.',
+      })
+    )
+    return screen.getByText(WAITING)
+  }
+
+  afterEach(() => {
+    document.documentElement.classList.remove('analyzer')
+    theme.appMode = 'live'
+  })
+
+  it('takes its dark colours, since the Analyzer page is dark', () => {
+    theme.appMode = 'analyzer'
+    document.documentElement.classList.add('analyzer')
+    const waiting = renderSave()
+    const card = waiting.parentElement as HTMLElement
+
+    expect(card.className).toContain('dark:bg-amber-950/40')
+    expect(waiting.className).toContain('dark:text-amber-200')
+    expect(card.matches(darkVariantSelector())).toBe(true)
+    expect(waiting.matches(darkVariantSelector())).toBe(true)
+  })
+
+  it('keeps its light colours on a light page', () => {
+    const waiting = renderSave()
+
+    expect((waiting.parentElement as HTMLElement).matches(darkVariantSelector())).toBe(false)
+  })
+})
+
+describe('the engine request card for a save', () => {
+  it('shows the whole source under its own headline, as the API card does', () => {
+    const source = `${'# a line of the strategy\n'.repeat(400)}print('the end')\n`
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'save_python_strategy',
+        args: { filename: 'ema_cross', description: '', source, hidden: [] },
+        summary: 'Save the Python strategy ema_cross.',
+      })
+    )
+
+    expect(screen.getByText('Save the Python strategy ema_cross')).toBeInTheDocument()
+    expect(screen.queryByText('Save the Python strategy ema_cross.')).toBeNull()
+    expect(document.querySelector('pre')?.textContent).toBe(source)
+    expect(approve()).toBeEnabled()
+  })
+
+  it('cannot be approved while part of it cannot be shown', () => {
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'save_flow',
+        args: {
+          name: 'Hook (imported)',
+          workflow: '{}',
+          hidden: ['The workflow writes out a password, key or token at nodes[0].data.headers.'],
+        },
+        missing: ['workflow'],
+        summary: 'Save the flow: Hook (imported).',
+      })
+    )
+
+    expect(screen.getByText(/writes out a password, key or token/)).toBeInTheDocument()
+    expect(approve()).toBeDisabled()
   })
 })
 
@@ -301,5 +513,55 @@ describe('the engine request card in a message', () => {
 
     expect(screen.getByText('Expired.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+  })
+})
+
+describe('the approval level on an engine request', () => {
+  it('shows the chat level on an order and says orders keep their own approval', () => {
+    renderCard(engineRequest({ level: 'Full access' }))
+
+    expect(
+      screen.getByText('Approval level: Full access. Orders always keep their own approval.')
+    ).toBeInTheDocument()
+    expect(approve()).toBeEnabled()
+  })
+
+  it('shows the level on a save that waits at Ask for approval', () => {
+    renderCard(
+      engineRequest({
+        kind: 'confirmation',
+        tool: 'save_python_strategy',
+        args: { filename: 'ema.py', source: 'print(1)', description: '' },
+        level: 'Ask for approval',
+      })
+    )
+
+    expect(screen.getByText('Approval level: Ask for approval')).toBeInTheDocument()
+  })
+
+  it('reads a save the level ran as run without asking, with no buttons', () => {
+    const item = engineRequest({
+      kind: 'confirmation',
+      tool: 'save_python_strategy',
+      args: { filename: 'ema.py', source: 'print(1)', description: '' },
+      level: 'Full access',
+    })
+    const [resolved] = withResolution([item], {
+      request_id: 'req-1',
+      decision: 'allow',
+      source: 'level',
+    })
+
+    renderCard(resolved)
+
+    expect(
+      screen.getByText('Ran without asking: this chat is at Full access. The result follows below.')
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+  })
+
+  it('reads the level from the stream, and none when the server sent none', () => {
+    expect(readEngineRequest({ level: 'Approve for me' }).level).toBe('Approve for me')
+    expect(readEngineRequest({}).level).toBeNull()
   })
 })

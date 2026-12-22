@@ -27,7 +27,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
 import { CopyButton } from './CopyButton'
@@ -43,8 +43,6 @@ import {
 import { formatCountdown } from './deviceSignIn'
 import { useSecondsLeft } from './useSecondsLeft'
 
-const POLL_MS = 2000
-
 /** Where OpenAI's UI guidelines send "Manage usage" (developers.openai.com/siwc/ui-ux-guidelines, read 4 Dec 2026). */
 const CHATGPT_USAGE_URL = 'https://chatgpt.com/settings/usage'
 
@@ -53,10 +51,6 @@ const DIRECT_REFUSED =
 
 const SETTINGS_SENTENCE =
   "OpenAI has not confirmed that OpenAlgo's access was withdrawn, so remove OpenAlgo's access in your ChatGPT Settings as well."
-
-function codeIsLive(code: ChatGptImportCode | null): boolean {
-  return code !== null && code.expires_at * 1000 > Date.now()
-}
 
 function Countdown({ expiresAt, expired }: { expiresAt: number | null; expired: string }) {
   const remaining = useSecondsLeft(expiresAt)
@@ -76,7 +70,7 @@ function Outcome({ login }: { login: ChatGptLogin }) {
       className={cn(
         'block rounded-md border px-3 py-2 text-sm',
         login.state === 'failed'
-          ? 'border-destructive/50 text-destructive'
+          ? 'border-loss bg-loss-soft text-loss'
           : 'border-border text-muted-foreground'
       )}
     >
@@ -120,7 +114,7 @@ function Waiting({
   onCancel: () => void
 }) {
   return (
-    <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-4">
+    <div className="space-y-3 rounded-md border border-line bg-raised p-4">
       <p className="text-sm font-medium">Waiting for you to finish signing in</p>
       {link ? (
         <p className="text-sm">
@@ -180,7 +174,7 @@ function ImportCodeCard({
   const remaining = useSecondsLeft(code.expires_at)
   if (remaining === null || remaining <= 0) {
     return (
-      <div className="mt-2 space-y-2 rounded-lg border border-border bg-muted/40 p-3">
+      <div className="mt-2 space-y-2 rounded-md border border-line bg-raised p-3">
         <p className="text-sm text-muted-foreground">This code has expired. Get a new code.</p>
         <Button type="button" size="sm" variant="outline" disabled={issuing} onClick={onIssue}>
           {issuing ? 'Getting a code' : 'Get a new code'}
@@ -189,7 +183,7 @@ function ImportCodeCard({
     )
   }
   return (
-    <div className="mt-2 space-y-2 rounded-lg border border-border bg-muted/40 p-3">
+    <div className="mt-2 space-y-2 rounded-md border border-line bg-raised p-3">
       <div className="flex flex-wrap items-center gap-3">
         <span className="font-mono text-2xl font-semibold tracking-wider break-all select-all">
           {code.code}
@@ -295,7 +289,7 @@ function TransferSignIn({
 
 function Welcome({ onDismiss }: { onDismiss: () => void }) {
   return (
-    <div className="space-y-2 rounded-lg border border-border bg-muted/40 p-4">
+    <div className="space-y-2 rounded-md border border-line bg-raised p-4">
       <p className="text-sm font-medium">You're using your ChatGPT plan</p>
       <p className="text-sm text-muted-foreground">
         Eligible usage in OpenAlgo's agent uses your ChatGPT plan. Manage usage in your ChatGPT
@@ -351,7 +345,7 @@ function SignedIn({
         </div>
       </dl>
       {status.plan_usage_allowed ? null : (
-        <p className="text-sm text-destructive">
+        <p className="text-sm text-loss">
           This sign-in does not allow plan usage, so chatgpt/ models cannot run on it. Disconnect,
           then sign in again and allow plan usage on OpenAI's page.
         </p>
@@ -362,7 +356,13 @@ function SignedIn({
         still spends API credits.
       </p>
       <div className="flex flex-wrap items-center gap-3">
-        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onDisconnect}>
+        <Button
+          type="button"
+          size="sm"
+          variant="danger-outline"
+          disabled={busy}
+          onClick={onDisconnect}
+        >
           {disconnecting ? 'Disconnecting' : 'Disconnect'}
         </Button>
         <a
@@ -403,7 +403,7 @@ function SavedAccount({
   onRemove: () => void
 }) {
   return (
-    <div className="space-y-2 rounded-lg border border-border p-4">
+    <div className="space-y-2 rounded-md border border-line p-4">
       <p className="text-sm font-medium">Saved ChatGPT account</p>
       <p className="text-sm break-words text-muted-foreground">
         {`OpenAlgo keeps the ChatGPT account it was last signed in to${email ? ` (${email})` : ''}. `}
@@ -448,7 +448,12 @@ function DisconnectDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Keep it connected</AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm}>Disconnect</AlertDialogAction>
+          <AlertDialogAction
+            className={buttonVariants({ variant: 'destructive' })}
+            onClick={onConfirm}
+          >
+            Disconnect
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -633,11 +638,6 @@ export function ChatGptSubscriptionPanel() {
     },
     retry: false,
     staleTime: 15_000,
-    refetchInterval: (entry) =>
-      entry.state.data?.login.state === 'pending' || codeIsLive(importCode) ? POLL_MS : false,
-    // OpenAI's page or the sign-in tool has the trader's attention for the
-    // whole wait, so this tab is hidden exactly when the poll matters.
-    refetchIntervalInBackground: true,
   })
 
   const status = query.data

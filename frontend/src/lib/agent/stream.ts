@@ -43,7 +43,8 @@ import type {
 } from '@/api/agent'
 import { fetchCSRFToken } from '@/api/client'
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || ''
+/** The OpenAlgo server every agent request goes to: `VITE_API_URL`, or this page's own. */
+export const API_BASE_URL = import.meta.env.VITE_API_URL || ''
 
 /** Every route in `blueprints/agent.py` lives under this prefix. */
 export const AGENT_API_BASE = '/agent/api'
@@ -100,6 +101,8 @@ export interface ToolStartFrame {
   id: string
   name: string
   args: Record<string, unknown>
+  /** The call changes something the trader owns; see `ToolCall.writes`. */
+  writes?: boolean
 }
 
 /**
@@ -117,6 +120,23 @@ export interface ToolEndFrame {
   result: unknown
   /** Wall clock seconds, or null when the call was not measured. */
   duration: number | null
+  /** True when the call only loaded the tool's schema (`ToolCall.loaded`). */
+  loaded?: boolean
+  /** True when the engine's CLI had no tool by the name called (`ToolCall.misnamed`). */
+  misnamed?: boolean
+  /** True when the trader declined the call or it expired (`ToolCall.declined`). */
+  declined?: boolean
+  /** The call did not do what it was asked; see `ToolCall.failed`. */
+  failed?: boolean
+  /** Why it did not; see `ToolCall.reason`. */
+  reason?: string | null
+}
+
+/** Output a running call wrote so far: a command's next piece, appended in order. */
+export interface ToolOutputFrame {
+  type: 'tool_output'
+  id: string
+  text: string
 }
 
 /** One chunk of the model's reasoning trace, appended like a token. */
@@ -126,14 +146,22 @@ export interface ReasoningFrame {
 }
 
 /**
- * One chunk of OpenUI Lang markup from the `render_ui` tool.
+ * One view from the `render_ui` tool.
  *
- * Feed the renderer the whole accumulated string on every frame, not this
- * delta; its parser diffs internally and is O(new characters).
+ * `delta` is the view's whole program and `view` its id; each frame with a
+ * `view` is a view of its own. A frame without one is a piece of the single
+ * view an older server streamed, and is appended to it.
  */
 export interface UiFrame {
   type: 'ui'
   delta: string
+  view?: string
+  /**
+   * The page addresses the view's `WebSources` cites, exactly as written,
+   * after the server checked each against the turn's web steps. The browser
+   * lists and opens no other page.
+   */
+  pages?: string[]
 }
 
 /**
@@ -162,6 +190,34 @@ export interface VizFrame {
   source: string
 }
 
+/**
+ * The images, videos or audio a connector's answer carried, kept on this
+ * server. Sent right after the `tool_end` of the call named by `tool_id`.
+ * `items` is read through `readMedia` before anything draws: only a path on
+ * this server's media route is ever loaded.
+ */
+export interface MediaFrame {
+  type: 'media'
+  tool_id: string
+  items: unknown[]
+}
+
+/**
+ * A connector tool's own view of the call named by `tool_id`, sent right after
+ * its `tool_end`. Read through `readMcpApp` before anything draws.
+ */
+export interface McpAppFrame {
+  type: 'mcp_app'
+  tool_id: string
+  server: string
+  server_title: string
+  tool: string
+  tool_title: string
+  page: string
+  input: Record<string, unknown>
+  result: Record<string, unknown>
+}
+
 /** Commands for the `/trading` terminal to apply. */
 export interface ChartCommandFrame {
   type: 'chart_command'
@@ -180,6 +236,8 @@ export interface ConfirmFrame {
   run_id: string
   session_id: string
   requirements: ConfirmRequirement[]
+  /** The chat's approval level in words when the run paused. */
+  level?: string | null
 }
 
 /**
@@ -200,6 +258,39 @@ export interface NoticeFrame {
   type: 'notice'
   level: NoticeLevel
   message: string
+}
+
+/** The kind of step a running turn is on; a fixed word, never a symbol or query. */
+export type StatusStep =
+  | 'thinking'
+  | 'writing'
+  | 'waiting'
+  | 'asking'
+  | 'prices'
+  | 'options'
+  | 'account'
+  | 'orders'
+  | 'charts'
+  | 'analysis'
+  | 'symbols'
+  | 'web'
+  | 'connector'
+  | 'memory'
+  | 'building'
+  | 'planning'
+  | 'reading'
+  | 'working'
+
+/**
+ * What the bot is doing now, for the line under the answer. Live only.
+ *
+ * `phrase` is plain words with secrets masked, at most 60 characters, or empty
+ * when the page should use its own words for `step`.
+ */
+export interface StatusFrame {
+  type: 'status'
+  phrase: string
+  step: StatusStep
 }
 
 /**
@@ -236,6 +327,16 @@ export interface QuickModelFrame {
 }
 
 /**
+ * The backup model answers this message because the chat's engine cannot:
+ * `reason` is the engine's own sentence, its usage limit or a sign-out.
+ */
+export interface BackupModelFrame {
+  type: 'backup_model'
+  model: string
+  reason: string
+}
+
+/**
  * An engine took in a message sent mid-answer: the answer so far ends here,
  * and what follows answers that message.
  *
@@ -247,6 +348,16 @@ export interface SteeredFrame {
   content: string
   message_id: number | string
   answer_id: number | string
+}
+
+/**
+ * Questions the model put to the trader with `ask_trader`. Its turn ends with
+ * them, and the trader's next message is the answer.
+ */
+export interface QuestionFrame {
+  type: 'question'
+  id: string
+  questions: unknown[]
 }
 
 /** The run failed. The upstream message is carried verbatim. */
@@ -268,18 +379,24 @@ export type AgentFrame =
   | TokenFrame
   | ToolStartFrame
   | ToolEndFrame
+  | ToolOutputFrame
   | ReasoningFrame
   | UiFrame
   | VizFrame
+  | MediaFrame
+  | McpAppFrame
   | ChartCommandFrame
   | ConfirmFrame
   | EngineRequestFrame
   | EngineRequestResolvedFrame
   | NoticeFrame
+  | StatusFrame
   | UsageFrame
   | CompactionFrame
   | QuickModelFrame
+  | BackupModelFrame
   | SteeredFrame
+  | QuestionFrame
   | ErrorFrame
   | DoneFrame
 

@@ -23,13 +23,20 @@ from typing import Any
 
 import pytest
 from agent_engines_harness import (
+    PICTURE,
+    asking_session,
     bound_marker_walk,
     calls,
+    decline_when_asked,
+    drawing_toolkit,
     isolate,
+    refusing_toolkit,
     scratch_agent_db,
     set_knobs,
+    statuses_of,
     wait_until,
 )
+from test_agent_engines_approvals import placed, switches  # noqa: F401
 
 from services.agent import stream as agent_stream
 from services.agent.engines import bridge_host, codex_stream, confinement, discovery, procs
@@ -48,7 +55,7 @@ from services.agent.engines.codex_stream import (
     tools_missing,
 )
 from services.agent.engines.run import TurnHooks, breach_sentence
-from services.agent.engines.turn import Step, TurnRequest
+from services.agent.engines.turn import Step, TurnImage, TurnRequest
 from utils import stream_registry
 
 MESSAGE = "What moved NIFTY today?"
@@ -67,6 +74,7 @@ class StubBridge:
     def __init__(self, name: str = "oa_1234abcd") -> None:
         self.name = name
         self.tool_names = ("get_quote",)
+        self.web: list[str] = []
 
     @property
     def allowed_tools(self) -> tuple[str, ...]:
@@ -86,14 +94,20 @@ class StubBridge:
         tool = qualified[len(prefix) :] if qualified.startswith(prefix) else None
         return tool if tool in self.tool_names else None
 
-    def take_frames(self) -> list[Any]:
+    def take_frames(self, tool: str, arguments: object) -> list[Any]:
         return []
+
+    def take_declined(self, tool: str, arguments: object) -> bool:
+        return False
 
     def attach(self, run_id: str, engine_kind: str) -> None:
         pass
 
     def take_live_frames(self) -> list[Any]:
         return []
+
+    def note_web(self, urls: Any) -> None:
+        self.web.extend(urls)
 
     def close(self, source: str = "turn_end") -> None:
         pass
@@ -281,6 +295,17 @@ def mounted(engines, monkeypatch):
     bridge_host.stop()
 
 
+@pytest.fixture
+def drawing(monkeypatch):
+    """The ``viz`` toolkit swapped for :func:`agent_engines_harness.drawing_toolkit`;
+    request it before ``mounted``, which builds the session's tools."""
+    pytest.importorskip("agno")
+    from services.agent.tools import TOOLKITS
+
+    spec = next(spec for spec in TOOLKITS if spec.key == "viz")
+    monkeypatch.setattr(spec, "cls", drawing_toolkit())
+
+
 class Recorder:
     def __init__(self) -> None:
         self.sessions: list = []
@@ -466,6 +491,66 @@ class TestTurns:
         assert (usage["input_tokens"], usage["output_tokens"]) == (1200, 40)
         assert len(hooks.sessions) == 1
 
+    def test_an_image_rides_with_the_message_as_a_data_url(self, engines):
+        image = TurnImage("image/png", "iVBORw0KGgo=")
+
+        frames, _ = play(request(images=(image,)))
+
+        assert kinds(frames)[-1] == "done"
+        assert sent(engines.home, "turn/start")["input"][1:] == [
+            {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}
+        ]
+
+    def test_a_compaction_condenses_the_thread_in_place_and_asks_nothing_else(self, engines):
+        hooks = Recorder()
+        play(request(), hooks.hooks())
+        (first,) = hooks.sessions
+
+        frames, _ = play(request(session_id=first.session_id, compact=True), hooks.hooks())
+
+        assert kinds(frames)[0] == "start" and "compaction" in kinds(frames)
+        assert kinds(frames)[-1] == "done" and "error" not in kinds(frames)
+        assert sent(engines.home, "thread/compact/start") == {"threadId": first.session_id}
+        methods = [message.get("method") for message in rpc(engines.home)]
+        assert methods.count("turn/start") == 1, "the compaction started a turn of its own"
+        assert "thread/inject_items" not in methods
+        assert len(hooks.sessions) == 1, "the thread id is the same after a compaction"
+
+    def test_a_command_in_a_compactions_turn_kills_the_tree(self, engines):
+        hooks = Recorder()
+        play(request(), hooks.hooks())
+        (first,) = hooks.sessions
+        set_knobs(engines.home, "codex", compact="command")
+
+        frames, run = play(request(session_id=first.session_id, compact=True), hooks.hooks())
+
+        (breach,) = hooks.breaches
+        assert breach.reason == "tool" and breach.engine_kind == "codex"
+        assert error_of(frames) == BREACH
+        assert "compaction" not in kinds(frames)
+        assert process_gone(run.pid)
+
+    def test_a_compaction_that_fails_says_so(self, engines):
+        hooks = Recorder()
+        play(request(), hooks.hooks())
+        (first,) = hooks.sessions
+        set_knobs(engines.home, "codex", compact="error")
+
+        frames, _ = play(request(session_id=first.session_id, compact=True), hooks.hooks())
+
+        assert "compaction" not in kinds(frames)
+        assert error_of(frames) and frames[-1] == {"type": "done", "reason": "incomplete"}
+
+    def test_the_usage_holds_the_last_calls_context_and_the_models_window(self, engines):
+        hooks = Recorder()
+        play(request(), hooks.hooks())
+        (first,) = hooks.sessions
+
+        frames, _ = play(request(session_id=first.session_id), hooks.hooks())
+
+        usage = next(frame for frame in frames if frame["type"] == "usage")
+        assert (usage["context_tokens"], usage["context_window"]) == (1240, 272_000)
+
     def test_a_resumed_thread_is_given_the_instructions_only_when_they_changed(
         self, engines, monkeypatch
     ):
@@ -529,6 +614,19 @@ class TestTurns:
             "Codex is not signed in on the machine running OpenAlgo."
         )
         assert "Agent settings" in error_of(frames)
+
+    def test_a_usage_limit_is_its_own_error_with_codex_s_reset_words(self, engines):
+        set_knobs(engines.home, "codex", turn="usage-limit")
+
+        frames, _ = play(request())
+
+        error = next(frame for frame in frames if frame["type"] == "error")
+        assert error["kind"] == "limit"
+        assert error["message"] == (
+            "Codex has reached its plan's usage limit, so it cannot answer now. "
+            "It says to try again at 5:23 PM."
+        )
+        assert "Upgrade to Pro" not in json.dumps(frames)
 
     def test_a_retried_error_is_not_shown_and_the_last_error_is_shown_once(self, engines):
         set_knobs(engines.home, "codex", turn="error")
@@ -669,7 +767,40 @@ class TestConfigCheck:
         assert process_gone(run.pid)
 
 
+class TestLiveStatus:
+    """What Codex's own frames put on the live line under the answer."""
+
+    def test_its_reasoning_summary_is_the_phrase(self, engines):
+        set_knobs(engines.home, "codex", turn="reasoning")
+
+        frames, _ = play(request())
+
+        assert ("Thinking it through", "thinking") in statuses_of(frames)
+
+    def test_a_bridge_call_is_said_from_its_arguments(self, engines, mounted):
+        set_knobs(
+            engines.home, "codex", turn="bridge-call", args={"symbol": "INFY", "exchange": "NSE"}
+        )
+
+        frames, _ = play(request(bridge=mounted))
+
+        said = statuses_of(frames)
+        assert said[0] == ("Checking the INFY price", "prices")
+        assert all("get_quote" not in phrase for phrase, _step in said)
+
+
 class TestBridge:
+    def test_a_bare_bridge_token_codex_prints_is_logged_hidden(self, engines, mounted, tmp_path):
+        token = mounted.mcp_server["env"][bridge_host.TOKEN_ENV]
+        set_knobs(engines.home, "codex", stderr_first=[f"mcp server oa env {token}\n"])
+
+        frames, _ = play(request(bridge=mounted))
+
+        assert text(frames) == ANSWER
+        logged = b"".join(path.read_bytes() for path in (tmp_path / "log" / "engines").iterdir())
+        assert b"mcp server oa env [hidden]" in logged
+        assert token.encode() not in logged
+
     def test_a_bridge_call_is_tool_start_then_tool_end(self, engines, mounted):
         set_knobs(
             engines.home, "codex", turn="bridge-call", args={"symbol": "INFY", "exchange": "NSE"}
@@ -693,6 +824,33 @@ class TestBridge:
         (argv,) = starts(engines.home)
         assert f'mcp_servers.{mounted.name}.env_vars=["OA_BRIDGE_ADDR", "OA_BRIDGE_TOKEN"]' in argv
         assert mounted.mcp_server["env"]["OA_BRIDGE_TOKEN"] not in json.dumps(argv)
+
+    def test_two_calls_done_before_either_result_each_keep_their_own_frames(
+        self, engines, drawing, mounted
+    ):
+        from blueprints.agent import _TurnRecorder
+
+        pair = [
+            {"tool": "plot_stub", "args": {"symbol": "NIFTY"}},
+            {"tool": "make_picture", "args": {"prompt": "a cat"}},
+        ]
+        set_knobs(engines.home, "codex", turn="bridge-pair", pair=pair)
+
+        frames, _ = play(request(bridge=mounted))
+
+        steps = [frame for frame in frames if frame["type"] in ("tool_end", "viz", "media")]
+        assert [(frame["type"], frame.get("id") or frame.get("tool_id")) for frame in steps] == [
+            ("tool_end", "call-1"),
+            ("viz", None),
+            ("tool_end", "call-2"),
+            ("media", "call-2"),
+        ]
+        assert steps[1]["spec"] == {"s": "NIFTY"} and list(steps[3]["items"]) == [PICTURE]
+        recorder = _TurnRecorder()
+        for frame in frames:
+            recorder.observe(frame)
+        chart_call, picture_call = recorder.tools
+        assert "media" not in chart_call and picture_call["media"] == [PICTURE]
 
     def test_the_turn_waits_for_the_bridge_reported_before_the_thread(self, engines, mounted):
         set_knobs(engines.home, "codex", turn="bridge-call", bridge_start="early")
@@ -801,6 +959,27 @@ class TestWebSearch:
         }
         assert frames[-1]["reason"] == "stop"
         assert run._guard is not None and run._guard.closed
+        assert mounted._pages.has("https://www.nseindia.com/market-data/52-week-high-equity-market")
+        assert len(mounted._pages) == 1, "a search result with a domain and no URL is not a page"
+
+    def test_a_view_may_cite_the_page_codex_opened_and_not_one_it_only_searched(
+        self, engines, mounted
+    ):
+        from agno.exceptions import RetryAgentRun
+
+        from services.agent.tools.openui import check_markup
+
+        set_knobs(engines.home, "codex", turn="web-searched")
+        play(request(bridge=mounted, web=True))
+
+        def cites(url: str) -> str:
+            return f'root = Col([s])\ns = WebSources([{{url: "{url}", title: "NSE"}}])'
+
+        opened = "https://www.nseindia.com/market-data/52-week-high-equity-market"
+        assert check_markup(cites(opened), mounted._pages).entry is not None
+        with pytest.raises(RetryAgentRun) as caught:
+            check_markup(cites("https://www.nseindia.com/"), mounted._pages)
+        assert "Open the page, then cite the address you opened" in str(caught.value)
 
     def test_codex_runs_behind_the_guard_with_live_search(self, engines, mounted):
         set_knobs(engines.home, "codex", turn="happy")
@@ -944,3 +1123,64 @@ def test_every_feature_codex_lists_as_a_tool_is_forced_off():
     assert {"shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks"} <= set(
         FEATURES_OFF
     )
+
+
+@pytest.fixture
+def refusing(monkeypatch):
+    """The ``viz`` toolkit swapped for one whose ``refuse_stub`` returns the real
+    broker rejection of an order; request it before ``mounted``."""
+    pytest.importorskip("agno")
+    from test_agent_failed_actions import broker_rejection
+
+    from services.agent.tools import TOOLKITS
+
+    said = broker_rejection(monkeypatch)
+    spec = next(spec for spec in TOOLKITS if spec.key == "viz")
+    monkeypatch.setattr(spec, "cls", refusing_toolkit(said))
+    return said
+
+
+def test_a_refused_call_keeps_the_servers_mark_through_the_cli_and_the_bridge(
+    engines, refusing, mounted
+):
+    from test_agent_failed_actions import BROKER_SAID
+
+    set_knobs(
+        engines.home, "codex", turn="bridge-call", tool="refuse_stub", args={"symbol": "SBIN"}
+    )
+
+    frames, _ = play(request(bridge=mounted))
+
+    (end,) = [frame for frame in frames if frame["type"] == "tool_end"]
+    assert end["name"] == "refuse_stub" and end["ok"] is True
+    assert end["failed"] is True and BROKER_SAID.rstrip(".") in end["reason"]
+
+
+@pytest.fixture
+def asking(engines, switches, placed):  # noqa: F811
+    """A bridge session whose orders wait for the trader, the order toolkit stubbed."""
+    from services.agent.engines import approvals, bridge_host
+
+    approvals.reset_state()
+    bridge_host.stop()
+    session = asking_session()
+    yield session
+    session.close()
+    bridge_host.stop()
+    approvals.reset_state()
+
+
+def test_a_declined_order_is_the_traders_choice_not_a_failure(engines, asking, placed):  # noqa: F811
+    from test_agent_engines_approvals import ORDER
+
+    set_knobs(engines.home, "codex", turn="bridge-call", tool="place_order", args=ORDER)
+    trader = decline_when_asked()
+
+    frames, _ = play(request(bridge=asking))
+    trader.join(30)
+
+    resolved = [frame for frame in frames if frame["type"] == "engine_request_resolved"]
+    assert [(frame["decision"], frame["source"]) for frame in resolved] == [("deny", "user")]
+    (end,) = [frame for frame in frames if frame["type"] == "tool_end"]
+    assert end["name"] == "place_order" and end["ok"] is False and placed == []
+    assert end["declined"] is True and end["failed"] is False and end["reason"] is None

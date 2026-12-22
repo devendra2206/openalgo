@@ -20,12 +20,13 @@ Rerun it after each phase of agent work and compare the reports.
 - `--scripted` runs no model. A scripted OpenAI-compatible model answers every case that carries a `script`, which checks the benchmark itself; `test/test_eval_trading.py` runs it in CI.
 - A real model runs only with `OPENALGO_EVAL_LIVE=1`: every case is a real turn on that account. An API key is read from the environment variable `--key-env` names and goes into the run's scratch vault only. An engine runs on its own sign-in and first passes its safety Test, as it would in Agent settings.
 - `--api` takes the provider kind and the model, as Agent settings names them (`openai`, `anthropic`, `gemini`, `openrouter`, `openai_compatible` with `--base-url`).
+- `--repeat N` runs each case N times. Scored through `python -m evals`, every repetition is judged on its own: a case over its call budget in any repetition fails the budget, the suite's tool calls in all are checked for each repetition, and the pass rate counts each case once per repetition.
 - `--quick` switches on the quick model, so a simple question with nothing to act on goes to a fast model of the same provider. An engine takes its own fast model; an API run needs `--quick-model` to name the provider's fast model, which is added as a second row with the same key. The label gains `+quick`, a turn the quick model answered says so, and the summary counts them.
 - Reports go to `evals/reports/runs/` (not committed): a JSON file with every turn, its tool calls, tool results and answer, and a markdown summary.
 
 ## What a run touches
 
-Nothing of the operator's. Each run gets a scratch folder for every database, the log folder and the agent vault, with its own pepper and salt; no `.env` is read for broker keys. The broker-backed services the tools call (quotes, history, depth, symbols, expiries, the option chain, funds, positions, holdings, the order and trade books) are swapped for the fixed market. Order tools are offered on the order cases, and every approval they ask for is denied: no order is placed anywhere, not even in the sandbox.
+Nothing of the operator's. Each run gets a scratch folder for every database, the log folder and the agent vault, with its own pepper and salt; no `.env` is read for broker keys. Every port and bus address (the ZeroMQ bus, the websocket proxy, the app's own address) is a fresh loopback port of the run's own, so nothing it publishes or calls reaches an OpenAlgo running on the same computer. The broker-backed services the tools call (quotes, history, depth, symbols, expiries, the option chain, funds, positions, holdings, the order and trade books) are swapped for the fixed market. Order tools are offered on the order cases, and every approval they ask for is denied: no order is placed anywhere, not even in the sandbox.
 
 ## The market
 
@@ -46,3 +47,25 @@ Nothing of the operator's. Each run gets a scratch folder for every database, th
 - `script`: the scripted model's steps, `{"call": tool, "args": {...}}` then `{"say": text}`, with `{fact}` filled from the answer key.
 
 Add a case when a real chat went wrong: the trader's words, what the right answer needs, and why it is there (`why`).
+
+## Views
+
+`views.json` holds 42 questions whose answer is a chart or card: every shape `show_data` draws (ranking, change, parts of a whole, parts over time, range, meter, series, comparison, headline, table), `auto`, the fallback to a table when a result fits no shape or the one asked, a shareholding donut drawn with `render_ui` from a web page and cited, on the chat page and beside the chart, and two that are never drawn (a connector's prose, and price moves typed off the web). Some read NSE's connector or a custom research server (`connectors: true`); `connectors.py` answers both in process, through the real MCP client and toolkit, with NSE's own recorded tool list.
+
+    python -m evals.trading.run --scripted --cases views.json
+    OPENALGO_EVAL_LIVE=1 python -m evals.trading.run --cases views.json --engine claude_code
+    OPENALGO_EVAL_LIVE=1 python -m evals.trading.run --cases views.json --engine codex
+    OPENALGO_EVAL_LIVE=1 python -m evals.trading.run --cases views.json --api openai/gpt-6.2-sol --key-env OPENAI_API_KEY
+
+Through `python -m evals` they are the `views` and `views-live` suites. A case adds to the checks above:
+
+- `view`: the view one of the turn's `show_data` frames must be (`rank_bars`, `diverging_bars`, `donut`, `stacked_bars`, `dumbbell`, `meter`, `lines`, `compare`, `hero`, `table`).
+- `view_numbers`: answer-key entries the view must carry exactly, to the key's rounding, in its chart and again in its Table side, each checked on its own (a table view has only the Table side). Lines indexed to 100 are checked at their stored figures, and each line must be those figures indexed to 100 at its first point. `conn.*` entries are the connectors' figures.
+- `rebased`: true when the lines must be indexed to 100 and say from when (several instruments), false when they must stay in their own units (one instrument).
+- `reason`: true when the view must be a table that says why (a fallback); false when a table was asked for and needs no reason.
+- `no_view`: nothing may be drawn.
+- `web`: the turn has web search; the scripted run answers it in process with one recorded page.
+- `surface` and `chart_context`: the turn runs beside the chart, on that chart.
+- `view` `ui`: a `render_ui` view must be drawn. `cites`: it must cite a web page in `WebSources`. `no_table`: the answer must not repeat the view's figures as a markdown table.
+- `{result.1}` in a script is the label of the first result the turn kept, as the model reads it in the tool result.
+

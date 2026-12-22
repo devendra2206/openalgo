@@ -1,6 +1,7 @@
 import type {
   EngineRequest,
   EngineRequestDecision,
+  EngineRequestKind,
   EngineRequestResolution,
   EngineRequestSource,
 } from '@/api/agent'
@@ -25,7 +26,15 @@ export interface AgentEngineRequest {
 
 type Loose<T> = { [K in keyof T]?: unknown }
 
-const SOURCES: readonly EngineRequestSource[] = ['user', 'timeout', 'disconnect', 'turn_end']
+const SOURCES: readonly EngineRequestSource[] = [
+  'user',
+  'routine',
+  'level',
+  'timeout',
+  'disconnect',
+  'turn_end',
+  'asked',
+]
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -35,12 +44,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const KINDS: readonly EngineRequestKind[] = ['order', 'connector', 'command', 'confirmation']
+
 export function readEngineRequest(entry: Loose<EngineRequest>): EngineRequest {
   return {
     run_id: text(entry.run_id),
     request_id: text(entry.request_id),
     // An unknown kind is read as an order, which is the card that warns.
-    kind: entry.kind === 'connector' ? 'connector' : 'order',
+    kind: KINDS.find((known) => known === entry.kind) ?? 'order',
     tool: text(entry.tool),
     server: typeof entry.server === 'string' ? entry.server : null,
     args: isRecord(entry.args) ? entry.args : {},
@@ -52,6 +63,8 @@ export function readEngineRequest(entry: Loose<EngineRequest>): EngineRequest {
       typeof entry.expires_at === 'number' && Number.isFinite(entry.expires_at)
         ? entry.expires_at
         : 0,
+    paper: entry.paper === true,
+    level: typeof entry.level === 'string' && entry.level ? entry.level : null,
   }
 }
 

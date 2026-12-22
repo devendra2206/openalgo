@@ -9,23 +9,42 @@ from __future__ import annotations
 import re
 import types
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from agent_connector_fakes import connector
 from agent_engines_harness import agent_app, scratch_agent_db, signed_in
+from sqlalchemy.exc import OperationalError
 
 import blueprints.agent as agent_routes
 from database import agent_db, agent_engines_db
 from limiter import limiter
-from services.agent import bots, prompts
+from services.agent import (
+    bot_history,
+    bot_profile,
+    bot_setup,
+    bots,
+    events,
+    learned_skills,
+    memory,
+    prompts,
+)
 from services.agent import tools as agent_tools
+from services.agent.commands.levels import CommandGrant
 from services.agent.engines import chat as engine_chat
 from services.agent.engines.chat import TurnTools
 from services.agent.mcp import prompt as mcp_prompt
 from services.agent.mcp import registry
+from services.agent.skills import catalog
+from services.agent.skills import registry as skill_registry
+from services.agent.skills.prompt import off_section, skills_section
 from services.agent.tools import ToolContext
+from services.agent.tools.memory import MemoryToolkit
 from utils import stream_registry
+
+pytestmark = pytest.mark.usefixtures("rollover_half_a_day_away")
 
 USER = "bots-tests"
 OTHER = "someone-else"
@@ -39,19 +58,6 @@ def store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     _session, cleanup = scratch_agent_db(monkeypatch, tmp_path)
     yield
     cleanup()
-
-
-def connector(key: str) -> Any:
-    spec = types.SimpleNamespace(
-        key=key,
-        title=key.upper(),
-        use_for=f"{key} data",
-        description="",
-        caveats="",
-        provider="",
-        surfaces=("chat",),
-    )
-    return types.SimpleNamespace(spec=spec, enabled=True, asks_approval=False)
 
 
 @pytest.fixture
@@ -82,6 +88,24 @@ def conversation(user: str = USER, bot_id: int | None = None) -> int:
     return int(created["id"])
 
 
+def paused_on(chat_id: int, run_id: str = "paused", user: str = USER) -> None:
+    """The Inbox item of a run paused on a call, as its turn's end opens it."""
+    opened = agent_db.open_inbox_item(
+        user,
+        None,
+        chat_id,
+        agent_db.NewInboxItem(
+            kind="approval",
+            origin="chat",
+            subject="Buy one lot",
+            text="Buy one lot.",
+            card={"source": "api", "requirements": []},
+            run_id=run_id,
+        ),
+    )
+    assert opened is not None
+
+
 def context(**values: Any) -> ToolContext:
     asked: dict[str, Any] = {
         "conversation_id": 7,
@@ -94,6 +118,25 @@ def context(**values: Any) -> ToolContext:
 
 @pytest.mark.usefixtures("store")
 class TestStore:
+    def test_a_chat_naming_a_bot_that_is_gone_never_runs_as_the_built_in_bot(self) -> None:
+        with pytest.raises(bots.BotUnreadable):
+            bots.of_conversation({"bot_id": 999}, USER)
+
+    def test_a_bot_that_cannot_be_read_is_an_error_not_a_missing_bot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bot = new_bot(paper=True)
+
+        def locked(*_args: Any, **_kwargs: Any) -> Any:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+        monkeypatch.setattr(agent_db.db_session, "query", locked)
+
+        with pytest.raises(OperationalError):
+            agent_db.get_bot(bot["id"], USER)
+        with pytest.raises(bots.BotUnreadable):
+            bots.of_conversation({"bot_id": bot["id"]}, USER)
+
     def test_a_bot_is_listed_only_to_its_owner_in_its_order(self) -> None:
         second = new_bot(name="Second", position=2)
         first = new_bot(name="First", position=1)
@@ -109,6 +152,17 @@ class TestStore:
         assert created["toolkits"] is None
         assert created["connectors"] is None
         assert created["model_id"] is None
+
+    def test_a_bot_keeps_its_shape(self) -> None:
+        created = new_bot(shape="ghost")
+
+        updated, failure = agent_db.update_bot(
+            created["id"], USER, bots.checked({"shape": "star"}, creating=False)
+        )
+
+        assert created["shape"] == "ghost"
+        assert failure is None and updated is not None and updated["shape"] == "star"
+        assert new_bot()["shape"] is None
 
     def test_an_update_changes_only_the_fields_it_names(self) -> None:
         created = new_bot(instructions="Watch NIFTY.")
@@ -226,24 +280,146 @@ class TestChecked:
         with pytest.raises(ValueError, match="reasoning_effort"):
             bots.checked({"name": "x", "reasoning_effort": "max"}, creating=True)
 
+    def test_trading_and_paper_are_true_or_false_never_a_string(self) -> None:
+        for flag in ("may_trade", "paper"):
+            assert bots.checked({flag: False}, creating=False) == {flag: False}
+            for wrong in ("false", "true", 0, 1, None):
+                with pytest.raises(ValueError, match=f"{flag} must be true or false"):
+                    bots.checked({flag: wrong}, creating=False)
+
     def test_an_update_checks_only_what_it_names(self) -> None:
         assert bots.checked({"may_trade": True}, creating=False) == {"may_trade": True}
 
+    def test_a_face_is_white_black_or_cut_out(self) -> None:
+        for face in ("white", "black", None):
+            assert bots.checked({"face_color": face}, creating=False) == {"face_color": face}
+        assert bots.checked({"name": "x"}, creating=True)["face_color"] is None
+        with pytest.raises(ValueError, match="face_color must be one of white, black, or null"):
+            bots.checked({"face_color": "red"}, creating=False)
+
+    def test_a_bot_is_archived_and_restored_and_its_history_says_so(self) -> None:
+        created = new_bot()
+        assert created["archived"] is False
+
+        archived, failure = agent_db.update_bot(
+            created["id"],
+            USER,
+            bots.checked({"archived": True}, creating=False),
+            journal=bot_history.changes,
+        )
+        assert failure is None and archived is not None and archived["archived"] is True
+        assert bots.by_id(created["id"], USER) == replace(bots.from_row(created), archived=True)
+        agent_db.update_bot(created["id"], USER, {"archived": False}, journal=bot_history.changes)
+
+        history = agent_db.bot_changes(USER, created["id"])
+        assert history is not None
+        assert [row["summary"] for row in history] == ["Restored", "Archived"]
+        with pytest.raises(ValueError, match="archived must be true or false"):
+            bots.checked({"archived": "yes"}, creating=False)
+
+    def test_a_shape_is_one_of_the_bodies_or_the_candle(self) -> None:
+        for shape in (*bots.BODY_SHAPES, None):
+            assert bots.checked({"shape": shape}, creating=False) == {"shape": shape}
+        assert bots.checked({"name": "x"}, creating=True)["shape"] is None
+        with pytest.raises(ValueError, match="shape must be one of candle, circle"):
+            bots.checked({"shape": "triangle"}, creating=False)
+
+
+@pytest.mark.usefixtures("store")
+class TestOwnProfile:
+    @pytest.fixture
+    def told(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        published: list[str] = []
+        monkeypatch.setattr(events, "publish", lambda event, data=None: published.append(event))
+        return published
+
+    def test_a_bot_renames_itself_and_its_history_says_the_bot_did(self, told: list[str]) -> None:
+        created = new_bot(description="Options")
+        tools = MemoryToolkit(context(user_id=USER, bot_id=created["id"]))
+
+        reply = tools.profile_update(name="  Desk two ", description="Options and futures")
+
+        assert "Your name is now Desk two." in reply
+        assert "Your description is now: Options and futures" in reply
+        renamed = bots.by_id(created["id"], USER)
+        assert renamed is not None
+        assert (renamed.name, renamed.description) == ("Desk two", "Options and futures")
+        history = agent_db.bot_changes(USER, created["id"])
+        assert history is not None
+        assert {(row["field"], row["actor"]) for row in history} == {
+            ("name", "bot"),
+            ("description", "bot"),
+        }
+        assert told == [events.BOTS]
+
+    def test_the_built_in_bot_renames_itself_and_answers_to_the_new_name(
+        self, told: list[str]
+    ) -> None:
+        tools = MemoryToolkit(context(user_id=USER, bot_id=None))
+
+        assert "Your name is now bossbot." in tools.profile_update(name="bossbot")
+
+        assert bots.builtin_name() == "bossbot"
+        assert bots.by_id(None, USER) == replace(bots.builtin(), name="bossbot")
+        assert bots.section(bots.builtin()).body == "Your name is bossbot."
+        history = agent_db.bot_changes(USER, agent_db.BUILTIN_BOT_KEY)
+        assert history is not None
+        assert [(row["field"], row["actor"]) for row in history] == [("name", "bot")]
+        assert told == [events.BOTS]
+
+    def test_the_built_in_bot_describes_itself_as_another_bot_does(self, told: list[str]) -> None:
+        tools = MemoryToolkit(context(user_id=USER, bot_id=None))
+
+        reply = tools.profile_update(description="Watches NIFTY options")
+
+        assert "Your description is now: Watches NIFTY options" in reply
+        assert bots.builtin().description == "Watches NIFTY options"
+        assert told == [events.BOTS]
+
+    def test_a_change_that_cannot_be_made_is_refused_in_words_the_bot_can_use(
+        self, told: list[str]
+    ) -> None:
+        bot_id = new_bot()["id"]
+        builtin_tools = MemoryToolkit(context(user_id=USER, bot_id=None))
+        bot_tools = MemoryToolkit(context(user_id=USER, bot_id=bot_id))
+
+        assert "Give a new name, a new description, or both." in bot_tools.profile_update()
+        assert "Give a new name" in builtin_tools.profile_update()
+        assert bot_setup.OUTSIDE_SETUP in builtin_tools.profile_update(instructions="Be brief")
+        assert f"longer than {bots.NAME_CHARS}" in bot_tools.profile_update(name="x" * 81)
+        with pytest.raises(bot_profile.ProfileRefusal, match=re.escape(agent_db.BOT_NOT_FOUND)):
+            bot_profile.update(OTHER, bot_id, name="Mine now")
+        assert bots.builtin_name() == bots.BUILTIN_NAME
+        assert told == []
+
 
 class TestScope:
-    def test_the_built_in_bot_leaves_the_context_alone(self) -> None:
+    @pytest.mark.usefixtures("store")
+    def test_the_built_in_bot_changes_only_the_skills_of_the_context(self) -> None:
         asked = context()
 
-        scoped = bots.scoped(asked, bots.BUILTIN)
+        scoped = bots.scoped(asked, bots.builtin())
 
-        assert scoped == asked
+        assert replace(scoped, skill_toolkits=frozenset(), skills_off=()) == asked
+        assert scoped.skills == frozenset()
+        assert [name for name, _title in scoped.skills_off] == [
+            "openscript",
+            "flow-builder",
+            "backtesting",
+        ]
+        assert scoped.skill_toolkits == {bots.SKILL_CARD_TOOLKIT}
 
-    def test_a_bot_offers_only_its_toolkits(self) -> None:
+    @pytest.mark.parametrize("commands_on", [False, True], ids=["commands off", "commands on"])
+    def test_a_bot_offers_only_its_toolkits(self, commands_on: bool, tmp_path: Path) -> None:
         bot = bots.Bot(id=1, name="b", toolkits=frozenset({"market", "symbols"}), may_trade=True)
+        grant = CommandGrant(level="ask", folder=str(tmp_path), bot_id=1, bot_name="b")
+        asked = context(commands=grant if commands_on else None)
 
-        keys = {spec.key for spec in agent_tools.select_specs(bots.scoped(context(), bot))}
+        keys = {spec.key for spec in agent_tools.select_specs(bots.scoped(asked, bot))}
 
-        assert keys == {"market", "symbols", bots.ORDERS_TOOLKIT}
+        offered = {"market", "symbols", bots.ORDERS_TOOLKIT, bots.SETTING_TOOLKIT}
+        offered |= {bots.SHOW_DATA_TOOLKIT, bots.SKILL_CARD_TOOLKIT, bots.USAGE_TOOLKIT}
+        assert keys == offered | ({bots.COMMANDS_TOOLKIT} if commands_on else set())
 
     def test_may_trade_alone_decides_the_order_tools(self) -> None:
         with pytest.raises(ValueError, match="does not exist: orders"):
@@ -288,7 +464,13 @@ def tool_owners(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, st
     owners: dict[str, str] = {}
     try:
         for surface in sorted(agent_tools.ALL_SURFACES):
-            asked = context(surface=surface, mcp_enabled=False)
+            asked = context(
+                surface=surface,
+                mcp_enabled=False,
+                skills=frozenset({"openscript"}),
+                skill_toolkits=skill_registry.brought_toolkits(),
+                skills_off=(("flow-builder", "Flow"),),
+            )
             for spec in agent_tools.select_specs(asked):
                 for toolkit in agent_tools.build_toolkits(asked, only={spec.key}):
                     for name in toolkit.functions:
@@ -299,11 +481,26 @@ def tool_owners(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, st
 
 
 def every_section_a_bot_is_taught() -> list[prompts.PromptSection]:
+    index = learned_skills.index_of(
+        [agent_db.LearnedSkill("trade-plan", "Use when planning a trade", "- Size first")]
+    )
+    built_in_skills = skills_section(
+        catalog.loaded(skill_registry.builtin_names(), agent_tools.SURFACE_CHAT)
+    )
+    assert index is not None and built_in_skills is not None
     found: list[prompts.PromptSection] = []
     pending = [
         *prompts.sections_for(agent_tools.SURFACE_CHAT),
         prompts.ENGINE_SDK_SECTION,
         prompts.ENGINE_BRIDGE_SDK_SECTION,
+        prompts.ENGINE_LIVE_SECTION,
+        prompts.ENGINE_OPENUI_SECTION,
+        memory.RULES,
+        bot_setup.SECTION,
+        index,
+        built_in_skills,
+        off_section((("openscript", "OpenScript"),), card=True),
+        off_section((("openscript", "OpenScript"),), card=False),
     ]
     while pending:
         section = pending.pop()
@@ -336,7 +533,9 @@ class TestPromptTies:
         assert prompts.OPENALGO_SDK_SECTION.title in text
 
     def test_every_toolkit_keeps_the_prompt_as_it_was(self) -> None:
-        every = prompts.build_system_prompt(toolkits=frozenset(bots.toolkit_choices()))
+        every = prompts.build_system_prompt(
+            toolkits=frozenset(bots.toolkit_choices()) | bots.ALWAYS_OFFERED
+        )
 
         assert every == prompts.build_system_prompt()
 
@@ -346,20 +545,28 @@ class TestPromptTies:
         assert prompts.SDK_GUIDE_TOOL not in text
         assert "the `openalgo` SDK is the only supported way" in text
 
-    def test_the_bot_section_carries_its_instructions_and_name(self) -> None:
-        bot = bots.Bot(id=3, name="Options desk", instructions="  Only talk about options.  ")
+    def test_the_bot_section_names_the_bot_and_carries_its_job_and_instructions(self) -> None:
+        bot = bots.Bot(
+            id=3,
+            name="Options desk",
+            description=" Options only ",
+            instructions="  Only talk about options.  ",
+        )
 
         section = bots.section(bot)
 
-        assert section is not None
         assert section.title == "YOU ARE OPTIONS DESK"
-        assert section.body == "Only talk about options."
-        assert bots.section(bots.BUILTIN) is None
-        assert bots.section(bots.Bot(id=3, name="x", instructions=" ")) is None
+        assert section.body == (
+            "Your name is Options desk.\nYour job: Options only\n\nOnly talk about options."
+        )
+        assert bots.section(bots.Bot(id=None, name="OpenAlgo")).body == "Your name is OpenAlgo."
+        assert bots.section(bots.Bot(id=3, name="x", instructions=" ")).body == "Your name is x."
 
 
 @pytest.fixture
-def routes(monkeypatch: pytest.MonkeyPatch, store: None) -> Iterator[types.SimpleNamespace]:
+def routes(
+    monkeypatch: pytest.MonkeyPatch, store: None, rollover_half_a_day_away: None
+) -> Iterator[types.SimpleNamespace]:
     """The agent blueprint with a default API model whose agent and stream are stubbed."""
     monkeypatch.setattr(limiter, "enabled", False)
     monkeypatch.setattr(agent_routes, "_openalgo_api_key", lambda _username: "oa-test-key")
@@ -405,6 +612,21 @@ class TestRoutes:
         assert pages.match("/agent/c/42") == ("react.react_agent_chat", {"conversation_id": 42})
         assert pages.match("/agent") == ("react.react_agent", {})
 
+    def test_the_built_in_bot_is_listed_by_its_name_and_each_edit_tells_every_page(
+        self, routes: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        told: list[str] = []
+        monkeypatch.setattr(events, "publish", lambda event, data=None: told.append(event))
+        assert call(routes, "patch", "/bots/builtin", {"name": "bossbot"})[0] == 200
+
+        builtin = call(routes, "get", "/bots")[1]["builtin"]
+        assert (builtin["id"], builtin["name"]) == (None, "bossbot")
+        bot_id = call(routes, "post", "/bots", {"name": "Scalper"})[1]["data"]["id"]
+        assert call(routes, "patch", f"/bots/{bot_id}", {"name": "Scalper two"})[0] == 200
+        assert call(routes, "delete", f"/bots/{bot_id}")[0] == 200
+
+        assert told == [events.BOTS, events.BOTS, events.BOTS, events.BOTS, events.INBOX]
+
     def test_bots_are_created_listed_changed_and_deleted(self, routes: Any) -> None:
         status, created = call(routes, "post", "/bots", {"name": "Scalper", "may_trade": True})
         assert status == 201
@@ -413,7 +635,7 @@ class TestRoutes:
         status, listed = call(routes, "get", "/bots")
         assert status == 200
         assert [row["name"] for row in listed["data"]] == ["Scalper"]
-        assert listed["builtin"] == {"id": None, "name": bots.BUILTIN_NAME}
+        assert (listed["builtin"]["id"], listed["builtin"]["name"]) == (None, bots.BUILTIN_NAME)
         (market,) = [item for item in listed["toolkits"] if item["key"] == "market"]
         assert market["description"]
         assert bots.ORDERS_TOOLKIT not in {item["key"] for item in listed["toolkits"]}
@@ -442,7 +664,12 @@ class TestRoutes:
         chat(routes, bot_id=bot["id"], trading_enabled=True)
 
         (asked, kwargs) = routes.built[0]
-        assert asked.toolkits == {"market", "options", bots.ORDERS_TOOLKIT}
+        assert asked.toolkits == {
+            "market",
+            "options",
+            *bots.ALWAYS_OFFERED,
+            bots.SKILL_CARD_TOOLKIT,
+        }
         assert asked.trading_enabled is False
         assert kwargs["model_id"] == model_id
         assert kwargs["reasoning_effort"] == "high"
@@ -469,7 +696,10 @@ class TestRoutes:
         assert asked.toolkits is None
         assert asked.connectors is None
         assert kwargs["model_id"] is None
-        assert kwargs["extra_sections"] == ()
+        assert [section.key for section in kwargs["extra_sections"]] == [
+            bots.SECTION_KEY,
+            memory.RULES_KEY,
+        ]
 
     def test_a_model_named_in_the_request_still_wins(self, routes: Any) -> None:
         bot = new_bot(model_id=model_row("bot-model"))
@@ -518,6 +748,36 @@ class TestRoutes:
 
         assert status == 200, body
         assert folded_with == [bot["model_id"]]
+
+    def test_an_archived_bot_answers_nothing_until_it_is_restored(self, routes: Any) -> None:
+        bot = new_bot(name="Desk")
+        chat(routes, bot_id=bot["id"])
+        (opened,) = agent_db.list_conversations(USER)
+        assert call(routes, "patch", f"/bots/{bot['id']}", {"archived": True})[0] == 200
+
+        old = routes.client.post(
+            f"{API}/chat/stream", json={"message": "Again", "conversation_id": opened["id"]}
+        )
+        spoken = routes.client.post(
+            f"{API}/chat/stream",
+            json={"message": "Again", "conversation_id": opened["id"], "surface": "voice"},
+        )
+        fresh = routes.client.post(
+            f"{API}/chat/stream", json={"message": "Hi", "bot_id": bot["id"]}
+        )
+        empty, body = call(routes, "post", "/conversations", {"bot_id": bot["id"]})
+
+        assert old.status_code == spoken.status_code == fresh.status_code == empty == 409
+        assert old.get_json()["message"] == (
+            "Desk is archived. Restore it from Archived bots in the sidebar to chat with it."
+        )
+        assert body["kind"] == "config"
+        assert len(agent_db.list_conversations(USER)) == 1
+        status, listed = call(routes, "get", "/bots")
+        assert status == 200 and listed["data"][0]["archived"] is True
+
+        assert call(routes, "patch", f"/bots/{bot['id']}", {"archived": False})[0] == 200
+        chat(routes, conversation_id=opened["id"])
 
     def test_a_missing_bot_is_refused_before_a_chat_opens(self, routes: Any) -> None:
         response = routes.client.post(f"{API}/chat/stream", json={"message": "Hi", "bot_id": 999})
@@ -592,6 +852,7 @@ class TestRoutes:
             agent_routes.agent_stream, "stream_continue", lambda *_a, **_k: iter([DONE])
         )
 
+        paused_on(chat_id)
         response = routes.client.post(
             f"{API}/chat/confirm",
             json={
@@ -607,7 +868,149 @@ class TestRoutes:
         response.get_data()
         ((asked, kwargs),) = routes.built
         assert kwargs["model_id"] == model_id
-        assert asked.toolkits == {"market", bots.ORDERS_TOOLKIT}
+        assert asked.toolkits == {"market", *bots.ALWAYS_OFFERED, bots.SKILL_CARD_TOOLKIT}
+        assert asked.turn_origin is None
+
+    def test_an_approval_resumes_a_routine_s_turn_as_the_routine_s(
+        self, routes: Any, monkeypatch: Any
+    ) -> None:
+        chat_id = conversation()
+        opening, _failure = agent_db.add_message(
+            chat_id,
+            "user",
+            "[Routine] Open check. Task: Buy one lot",
+            origin="routine",
+            notices=[{"type": agent_routes.RUN_OPTIONS_NOTICE, "search_words": "Read SBIN news"}],
+        )
+        assert opening is not None
+        notices = [{"type": "confirm", "tool": "place_order"}, {"type": "run", "run_id": "paused"}]
+        agent_db.add_message(chat_id, "assistant", "", notices=notices)
+        monkeypatch.setattr(
+            agent_routes.agent_stream, "stream_continue", lambda *_a, **_k: iter([DONE])
+        )
+
+        paused_on(chat_id)
+        response = routes.client.post(
+            f"{API}/chat/confirm",
+            json={
+                "conversation_id": chat_id,
+                "run_id": "paused",
+                "session_id": "session-1",
+                "decisions": {"call-1": True},
+            },
+        )
+
+        assert response.status_code == 200, response.get_data(as_text=True)
+        response.get_data()
+        ((asked, _kwargs),) = routes.built
+        assert asked.turn_origin == "routine"
+        assert asked.extras["user_message"] == "Read SBIN news"
+
+    def test_a_spoken_question_in_a_bots_chat_runs_as_that_bot(self, routes: Any) -> None:
+        bot = new_bot(
+            toolkits=["market"], may_trade=True, paper=True, instructions="Watch the open"
+        )
+        chat_id = conversation(bot_id=bot["id"])
+
+        chat(routes, conversation_id=chat_id, surface="voice", trading_enabled=True)
+
+        ((asked, kwargs),) = routes.built
+        assert asked.bot_id == bot["id"]
+        assert asked.paper is True
+        assert asked.toolkits == {"market", *bots.ALWAYS_OFFERED}
+        (section,) = [s for s in kwargs["extra_sections"] if s.key == bots.SECTION_KEY]
+        assert "Watch the open" in section.body
+
+    def test_a_chat_whose_bot_cannot_be_read_is_refused(
+        self, routes: Any, monkeypatch: Any
+    ) -> None:
+        bot = new_bot(paper=True)
+        chat_id = conversation(bot_id=bot["id"])
+
+        def unreadable(*_args: Any) -> Any:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+        monkeypatch.setattr(agent_db, "get_bot", unreadable)
+        response = routes.client.post(
+            f"{API}/chat/stream", json={"message": "Buy", "conversation_id": chat_id}
+        )
+
+        assert response.status_code == 503
+        assert response.get_json()["message"] == "Could not read this chat's bot. Try again."
+        assert routes.built == []
+
+    def test_an_approval_keeps_the_sandbox_its_question_was_asked_on(
+        self, routes: Any, monkeypatch: Any
+    ) -> None:
+        bot = new_bot(toolkits=["market"], may_trade=True, paper=True)
+        chat_id = conversation(bot_id=bot["id"])
+        notices = agent_routes._run_options_notice(None, [], True, paper=True)
+        question, _failure = agent_db.add_message(chat_id, "user", "Buy one lot", notices=notices)
+        assert question is not None
+        paused = [{"type": "confirm", "tool": "place_order"}, {"type": "run", "run_id": "paused"}]
+        answer, _failure = agent_db.add_message(chat_id, "assistant", "", notices=paused)
+        assert answer is not None
+        assert call(routes, "patch", f"/bots/{bot['id']}", {"paper": False})[0] == 200
+        monkeypatch.setattr(
+            agent_routes.agent_stream, "stream_continue", lambda *_a, **_k: iter([DONE])
+        )
+
+        paused_on(chat_id)
+        response = routes.client.post(
+            f"{API}/chat/confirm",
+            json={
+                "conversation_id": chat_id,
+                "run_id": "paused",
+                "session_id": "session-1",
+                "decisions": {"call-1": True},
+                "trading_enabled": True,
+            },
+        )
+
+        assert response.status_code == 200, response.get_data(as_text=True)
+        response.get_data()
+        ((asked, _kwargs),) = routes.built
+        assert asked.paper is True
+
+    def test_an_approval_after_a_message_steered_in_keeps_how_its_question_was_asked(
+        self, routes: Any, monkeypatch: Any
+    ) -> None:
+        bot = new_bot(toolkits=["market"], may_trade=True, paper=True)
+        chat_id = conversation(bot_id=bot["id"])
+        notices = agent_routes._run_options_notice(None, [], False, paper=True)
+        question, _failure = agent_db.add_message(chat_id, "user", "Buy one lot", notices=notices)
+        assert question is not None
+        agent_routes._store_steer(
+            agent_routes._TurnRecorder(), chat_id, {"content": "Make it NIFTY"}
+        )
+        paused = [{"type": "confirm", "tool": "place_order"}, {"type": "run", "run_id": "paused"}]
+        answer, _failure = agent_db.add_message(chat_id, "assistant", "", notices=paused)
+        assert answer is not None
+        assert [(row["content"], row["sent_mid_turn"]) for row in agent_db.list_messages(chat_id)][
+            :2
+        ] == [("Buy one lot", False), ("Make it NIFTY", True)]
+        assert call(routes, "patch", f"/bots/{bot['id']}", {"paper": False})[0] == 200
+        monkeypatch.setattr(
+            agent_routes.agent_stream, "stream_continue", lambda *_a, **_k: iter([DONE])
+        )
+
+        paused_on(chat_id)
+        response = routes.client.post(
+            f"{API}/chat/confirm",
+            json={
+                "conversation_id": chat_id,
+                "run_id": "paused",
+                "session_id": "session-1",
+                "decisions": {"call-1": True},
+                "trading_enabled": True,
+            },
+        )
+
+        assert response.status_code == 200, response.get_data(as_text=True)
+        response.get_data()
+        ((asked, _kwargs),) = routes.built
+        assert asked.paper is True
+        assert asked.web_search_enabled is False
 
 
 class TestEngineRoute:
@@ -643,7 +1046,7 @@ class TestEngineRoute:
                 spec=spec, target=types.SimpleNamespace(model=None)
             ),
         )
-        monkeypatch.setattr(agent_routes.quick_model, "for_engine", lambda *_a: None)
+        monkeypatch.setattr(agent_routes.quick_model, "for_engine", lambda *_a, **_k: None)
         monkeypatch.setattr(engine_chat, "effort_for", lambda *_a: None)
         monkeypatch.setattr(agent_routes, "_engine_sign_in_command", lambda _kind: None)
         monkeypatch.setattr(engine_chat, "open_tools", open_tools)
@@ -654,7 +1057,12 @@ class TestEngineRoute:
         )
 
         assert response.status_code == 503
-        assert seen["context"].toolkits == {"market", "options", bots.ORDERS_TOOLKIT}
+        assert seen["context"].toolkits == {
+            "market",
+            "options",
+            *bots.ALWAYS_OFFERED,
+            bots.SKILL_CARD_TOOLKIT,
+        }
         assert seen["context"].web_search_enabled is False
         assert [section.key for section in seen["tools"].sections] == [bots.SECTION_KEY]
 

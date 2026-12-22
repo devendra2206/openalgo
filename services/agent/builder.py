@@ -55,17 +55,27 @@ from zoneinfo import ZoneInfo
 from database import agent_db
 from database.agent_vault import SecretUnreadable, unreadable_sentence
 from database.engine_factory import create_db_engine
-from services.agent import chatgpt_oauth, chatgpt_plan, prompts, settings
+from services.agent import (
+    approval_levels,
+    chatgpt_oauth,
+    chatgpt_plan,
+    litellm_model,
+    prompts,
+    settings,
+)
 from services.agent import tools as agent_tools
+from services.agent.commands import levels as command_levels
+from services.agent.commands import prompt as command_prompt
 from services.agent.frames import ErrorKind
 from services.agent.providers import (
     litellm_kwargs,
     litellm_model_id,
+    pdf_capable,
     reasoning_capable,
     validate_provider_config,
     vision_capable,
 )
-from services.agent.tools import ToolContext
+from services.agent.tools import SURFACE_VOICE, ToolContext
 from utils.logging import get_logger
 from utils.real_threading import Lock
 
@@ -81,7 +91,6 @@ __all__ = [
     "DEFAULT_NUM_HISTORY_RUNS",
     "DEFAULT_TOOL_CALL_LIMIT",
     "ENGINE_CHAT_ONLY",
-    "ENGINE_TOOLKITS",
     "AgentBuildError",
     "AgnoNotInstalled",
     "EngineOnlyInChat",
@@ -102,6 +111,7 @@ __all__ = [
     "run_toolkits",
     "session_db_path",
     "session_db",
+    "skill_prompt_sections",
     "tool_prompt_sections",
     "tool_factory",
 ]
@@ -174,8 +184,9 @@ DEFAULT_MAX_PROMPT_CHARS = 40000
 #: run on IST. This is not configuration, it is what the exchanges do.
 IST = ZoneInfo("Asia/Kolkata")
 
-#: The refusal for an engine model anywhere but a plain Agent chat turn.
-ENGINE_CHAT_ONLY = "Engines answer in the Agent chat, without attachments, for now."
+#: The refusal for an engine model anywhere but a typed chat turn: the Agent chat
+#: or the agent panel on /trading.
+ENGINE_CHAT_ONLY = "Engines answer in the Agent chat and the trading panel, for now."
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +263,15 @@ class VisionUnsupported(AgentBuildError):
     status = 400
 
 
+class PdfUnsupported(AgentBuildError):
+    """The turn carries a PDF and the resolved model cannot read one; refused as an image is."""
+
+    kind = ErrorKind.INPUT
+    status = 400
+
+
 class EngineOnlyInChat(AgentBuildError):
-    """The resolved model runs on an engine, which answers only an Agent chat turn.
+    """The resolved model runs on an engine, which answers only a typed chat turn.
 
     The chat route sends an engine row's turn to the engine before it builds
     anything, so this is reached only from another surface or route.
@@ -285,7 +303,7 @@ def _require_agno() -> tuple[type, type, type]:
     """Import the agno classes this module builds with.
 
     Returns:
-        The ``Agent``, ``LiteLLM`` and ``SqliteDb`` classes.
+        The ``Agent`` class, :func:`litellm_model.model_class` and ``SqliteDb``.
 
     Raises:
         AgnoNotInstalled: When the package is not installed, carrying the
@@ -294,13 +312,14 @@ def _require_agno() -> tuple[type, type, type]:
     try:
         from agno.agent import Agent
         from agno.db.sqlite import SqliteDb
-        from agno.models.litellm import LiteLLM
+
+        model_cls = litellm_model.model_class()
     except ImportError as exc:
         raise AgnoNotInstalled(
             "The agent module requires the 'agno' package, which is not installed. "
             "Install it with: uv add agno"
         ) from exc
-    return Agent, LiteLLM, SqliteDb
+    return Agent, model_cls, SqliteDb
 
 
 # ---------------------------------------------------------------------------
@@ -333,6 +352,7 @@ class ResolvedModel:
         supports_vision: Resolved against LiteLLM, not the raw column. The
             operator's checkbox only decides for a model LiteLLM has never
             heard of.
+        supports_pdf: Whether LiteLLM says the model reads a PDF file part.
         tools_unreliable: Operator-set flag. A tool-driven agent has to know.
         is_default: Whether this is the ``is_default`` row.
         has_key: Whether a key is stored for this model or its provider.
@@ -352,6 +372,7 @@ class ResolvedModel:
     is_default: bool
     has_key: bool
     secret_name: str | None
+    supports_pdf: bool = False
 
 
 def resolve_model(model_id: int | str | None = None) -> ResolvedModel:
@@ -373,7 +394,7 @@ def resolve_model(model_id: int | str | None = None) -> ResolvedModel:
         ModelNotFound: The named model is not registered.
         ModelDisabled: The named model is registered but switched off.
         ModelNotConfigured: No model was named and no enabled default exists.
-        EngineOnlyInChat: The model runs on an engine.
+        EngineOnlyInChat: The model, named or the default, runs on an engine.
         MissingCredential: The provider needs a key and none is stored.
         InvalidModelConfig: The row does not describe a usable model.
     """
@@ -404,7 +425,7 @@ def resolve_model(model_id: int | str | None = None) -> ResolvedModel:
     model_name = str(row.model_name or "").strip()
     base_url = str(row.base_url or "").strip() or None
     row_id = int(row.id)
-    display_name = str(row.display_name or model_name or f"model {row_id}")
+    display_name = str(agent_db.shown_name(row) or model_name or f"model {row_id}")
 
     # The key is fetched only to learn whether one exists. The plaintext is not
     # returned to the caller and does not leave this function.
@@ -444,6 +465,7 @@ def resolve_model(model_id: int | str | None = None) -> ResolvedModel:
         supports_reasoning=reasoning_capable(litellm_id, bool(row.supports_reasoning)),
         default_reasoning_effort=str(row.default_reasoning_effort or "off").strip().lower(),
         supports_vision=vision_capable(litellm_id, bool(row.supports_vision)),
+        supports_pdf=pdf_capable(litellm_id),
         tools_unreliable=bool(row.tools_unreliable),
         is_default=bool(row.is_default),
         has_key=has_key,
@@ -894,6 +916,10 @@ def build_session_state(context: ToolContext, **extra: Any) -> dict[str, Any]:
         "web_search_enabled": bool(context.web_search_enabled),
         "mcp_enabled": switches.mcp,
         "analyzer_mode": bool(context.analyzer_mode),
+        # Read back by this run's tool factory. agno 3.0.5 resumes a paused run
+        # with an empty state, so a resumed run takes paper from what its
+        # question stored instead.
+        "paper": bool(context.paper),
         "conversation_id": context.conversation_id,
         "user_id": context.user_id,
     }
@@ -989,24 +1015,104 @@ def _mcp_section(
 
 
 def tool_prompt_sections(
-    context: ToolContext, *, approvals: bool = True
+    context: ToolContext, *, approvals: bool = True, own_web: bool = False
 ) -> list[prompts.PromptSection]:
-    """The connector and web source sections a run with these tools is taught.
+    """The skills, connector and web source sections an engine turn with these tools
+    is taught.
 
     Args:
         context: The run's tool context, as the session asked.
         approvals: The run can ask the operator to approve a call; an engine
             turn cannot yet, so it is not taught ``request_mcp_action``.
+        own_web: The engine's own web search and page reading are on, in place of
+            OpenAlgo's web tools: it is taught the same sources, read with its own.
 
     Returns:
         The sections for the toolkits the run is offered, in prompt order.
     """
-    return _tool_sections(
-        context.surface,
-        build_session_state(context),
-        approvals=approvals,
-        connectors=context.connectors,
+    return [
+        *skill_prompt_sections(context, saves=context.turn_origin is None),
+        *_tool_sections(
+            context.surface,
+            build_session_state(context),
+            approvals=approvals,
+            connectors=context.connectors,
+        ),
+        *_own_web_sections(own_web),
+        *_read_as_text_sections(context),
+    ]
+
+
+def _own_web_sections(own_web: bool) -> list[prompts.PromptSection]:
+    """The web sources section of an engine turn with its own web tools on."""
+    if not own_web:
+        return []
+    from services.agent.web_prompt import web_prompt_section
+
+    section = web_prompt_section(settings.get_preferred_sources(), own_web_tools=True)
+    return [section] if section is not None else []
+
+
+def _read_as_text_sections(context: ToolContext) -> list[prompts.PromptSection]:
+    """What a turn whose answer is read as text is told: a chat app started it, or its
+    answer is also sent to chat apps."""
+    told = [prompts.CHAT_APP_SECTION] if context.in_chat_app else []
+    if context.sent_as_text:
+        told.append(prompts.SENT_AS_TEXT_SECTION)
+    return told
+
+
+@dataclass(frozen=True)
+class SwitchesTold:
+    """What a run is told about the trader's switches that keep its abilities off."""
+
+    lines: tuple[str, ...]
+    orders_named: bool
+
+
+def switches_told(context: ToolContext) -> SwitchesTold:
+    """The run's lines about the switches off, and whether one of them keeps orders off.
+
+    The settings card is offered on the chat and chart surfaces, to every bot.
+    """
+    from services.agent import switches
+
+    off = switches.off_for(context)
+    card = context.surface != SURFACE_VOICE and (
+        context.toolkits is None or switches.SETTING_TOOLKIT in context.toolkits
     )
+    return SwitchesTold(
+        lines=tuple(switches.prompt_lines(off, context.bot_id, card=card)),
+        orders_named=any(switch in switches.ORDER_SWITCHES for switch in off),
+    )
+
+
+def skill_prompt_sections(
+    context: ToolContext, *, saves: bool = True
+) -> list[prompts.PromptSection]:
+    """The skills on for the run's bot, read from disk on every build so an edited
+    SKILL.md applies on the next message, and the names of those off. A skill
+    that cannot be read costs its own line, never the run. ``saves`` is False on
+    a turn not offered the saves the skills end in."""
+    sections: list[prompts.PromptSection] = []
+    try:
+        from services.agent.skills import catalog
+        from services.agent.skills.prompt import off_section, skills_section
+
+        on = skills_section(catalog.loaded(context.skills, context.surface), saves=saves)
+        off = off_section(
+            context.skills_off,
+            card=bool(context.skills_off) and _offers(context, "skill_card"),
+        )
+        sections.extend(section for section in (on, off) if section is not None)
+    except Exception:
+        logger.exception("The agent skills section could not be built; continuing without it")
+    return sections
+
+
+def _offers(context: ToolContext, key: str) -> bool:
+    """Whether a run's bot may be offered toolkit ``key`` on its surface."""
+    return any(spec.key == key for spec in agent_tools.select_specs(context, only=(key,)))
 
 
 def _tool_sections(
@@ -1078,6 +1184,26 @@ def _effective_trading_enabled(session_flag: Any) -> bool:
         return False
 
 
+def tool_hooks(context: ToolContext) -> list[Callable[..., Any]]:
+    """The hooks every tool of an API model's run goes through, outermost first.
+
+    The turn's result recorder, when the turn keeps results, comes before the
+    argument guard, so it keeps the answer the model is shown: a refusal of
+    the call's arguments already rewritten as a named correction, a saved key
+    already masked.
+    """
+    from services.agent import data_results, tool_guard
+
+    results = data_results.results_of(context)
+    recorder = [] if results is None else [data_results.recorder(results)]
+    return [
+        *recorder,
+        tool_guard.argument_guard,
+        tool_guard.asking_guard,
+        approval_levels.level_guard,
+    ]
+
+
 def tool_factory(context: ToolContext) -> Callable[..., list[Any]]:
     """Build the callable agno calls to decide which tools a run gets.
 
@@ -1121,6 +1247,7 @@ def tool_factory(context: ToolContext) -> Callable[..., list[Any]]:
             surface=state.get("surface", context.surface),
             user_id=state.get("user_id", context.user_id),
             analyzer_mode=state.get("analyzer_mode", context.analyzer_mode),
+            paper=bool(state.get("paper", context.paper)),
             trading_enabled=bool(state.get("trading_enabled", context.trading_enabled)),
             web_search_enabled=bool(state.get("web_search_enabled", context.web_search_enabled)),
             # agno's run state does not carry these keys, so the fallback is
@@ -1132,29 +1259,22 @@ def tool_factory(context: ToolContext) -> Callable[..., list[Any]]:
             extras=context.extras,
             toolkits=context.toolkits,
             connectors=context.connectors,
+            bot_id=context.bot_id,
+            bot_setup=context.bot_setup,
+            commands=context.commands,
+            approval_level=context.approval_level,
+            turn_origin=context.turn_origin,
+            switches_off=context.switches_off,
+            skills=context.skills,
+            skill_toolkits=context.skill_toolkits,
+            skills_off=context.skills_off,
         )
-        return run_toolkits(asked)
+        from services.agent import tool_directory
+
+        sent = tool_directory.as_sent(asked.surface, run_toolkits(asked))
+        return approval_levels.for_api_run(sent, asked)
 
     return build_tools
-
-
-#: The toolkits an engine is offered through the bridge: reads, drawing, the
-#: connectors and, only for a turn that can ask the trader, the order tools.
-ENGINE_TOOLKITS: frozenset[str] = frozenset(
-    {
-        "orders",
-        "market",
-        "account",
-        "symbols",
-        "options",
-        "instrument",
-        "indicators",
-        "viz",
-        "sdk_guide",
-        "websearch",
-        "mcp",
-    }
-)
 
 
 def run_toolkits(context: ToolContext, *, engine: bool = False, orders: bool = False) -> list[Any]:
@@ -1162,9 +1282,11 @@ def run_toolkits(context: ToolContext, *, engine: bool = False, orders: bool = F
 
     The one place the agno tool factory and the engine bridge build toolkits.
     ``context`` carries what the run asked for; the switches AND it with the
-    database. An engine run is held to :data:`ENGINE_TOOLKITS`, and gets the
-    order tools only with ``orders``: its bridge can ask the trader and its CLI
-    waits long enough for the answer.
+    database. An engine run is held to the toolkits whose spec says
+    ``engines=True`` (``tools.engine_keys``), and gets the order tools only
+    with ``orders``: its bridge can ask the trader and its CLI waits long
+    enough for the answer. An API run also gets the drawing guide tool when it
+    is offered ``render_ui``; an engine's bridge adds its own.
 
     Args:
         context: The run's tool context.
@@ -1183,7 +1305,13 @@ def run_toolkits(context: ToolContext, *, engine: bool = False, orders: bool = F
         trading_enabled=switches.trading and (orders or not engine),
         mcp_enabled=switches.mcp,
     )
-    return agent_tools.build_toolkits(per_run, only=ENGINE_TOOLKITS if engine else None)
+    if engine:
+        return agent_tools.build_toolkits(per_run, only=agent_tools.engine_keys())
+    from services.agent.engines.bridge_tools import guide_toolkit
+
+    toolkits = agent_tools.build_toolkits(per_run)
+    guide = guide_toolkit(per_run, toolkits)
+    return [*toolkits, guide] if guide is not None else toolkits
 
 
 # ---------------------------------------------------------------------------
@@ -1199,6 +1327,7 @@ def build_agent(
     reasoning_effort: str | None = None,
     extra_sections: Iterable[prompts.PromptSection] = (),
     require_vision: bool = False,
+    require_pdf: bool = False,
     tool_call_limit: int = DEFAULT_TOOL_CALL_LIMIT,
     num_history_runs: int = DEFAULT_NUM_HISTORY_RUNS,
     max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
@@ -1220,6 +1349,8 @@ def build_agent(
         extra_sections: Prompt sections the surface adds or replaces.
         require_vision: True when the turn carries an image. The build is
             refused, by name, on a model that cannot read one.
+        require_pdf: True when the turn carries a PDF, refused the same way on
+            a model that cannot read one.
         tool_call_limit: Maximum tool calls for the whole run.
         num_history_runs: How many previous runs are replayed into context.
         max_prompt_chars: Budget for the system prompt. The pinned security
@@ -1233,7 +1364,6 @@ def build_agent(
             and an HTTP status.
     """
     agent_cls, _litellm_cls, _db_cls = _require_agno()
-    from services.agent import tool_guard
 
     requested = model_id if model_id is not None else context.extras.get("model_id")
     resolved = resolve_model(requested)
@@ -1246,35 +1376,35 @@ def build_agent(
             f"{resolved.display_name} cannot read images. Remove the image, or "
             "choose a model that supports vision."
         )
+    if require_pdf and not resolved.supports_pdf:
+        raise PdfUnsupported(
+            f"{resolved.display_name} cannot read PDF files. Remove the PDF, or "
+            "choose a model that reads them."
+        )
 
     model = build_model(resolved, reasoning_effort=reasoning_effort)
 
     state = build_session_state(context)
 
-    # The skills offered on this surface, read from disk on every build so an
-    # edited SKILL.md applies on the next message. Placed before the caller's
-    # sections so one of theirs with the same key still wins. A skill that
-    # cannot be read costs its own line, never the run.
-    skill_sections: list[prompts.PromptSection] = []
-    try:
-        from services.agent.skills.prompt import skills_section
-
-        section = skills_section(context.surface)
-        if section is not None:
-            skill_sections.append(section)
-    except Exception:
-        logger.exception("The agent skills section could not be built; continuing without it")
-
+    skill_sections = skill_prompt_sections(context)
     tool_sections = _tool_sections(context.surface, state, connectors=context.connectors)
+    taught = command_prompt.section(context.commands, command_levels.API)
+    if taught is not None:
+        tool_sections.append(taught)
+    tool_sections.extend(_read_as_text_sections(context))
 
+    told = switches_told(context)
     system_prompt = prompts.build_system_prompt(
         surface=context.surface,
         trading_enabled=bool(state["trading_enabled"]),
         analyzer_mode=bool(state["analyzer_mode"]),
+        paper=bool(state["paper"]),
         override=settings.get_system_prompt_override(),
         extra_sections=[*skill_sections, *tool_sections, *extra_sections],
         max_chars=max_prompt_chars,
-        toolkits=context.toolkits,
+        toolkits=context.offered_toolkits,
+        switch_lines=told.lines,
+        orders_named=told.orders_named,
     )
 
     agent = agent_cls(
@@ -1305,9 +1435,7 @@ def build_agent(
         add_history_to_context=True,
         num_history_runs=num_history_runs,
         max_tool_calls_from_history=DEFAULT_MAX_TOOL_CALLS_FROM_HISTORY,
-        # Outermost on every tool: a call whose arguments pydantic refuses comes
-        # back to the model as a named correction rather than pydantic's text.
-        tool_hooks=[tool_guard.argument_guard],
+        tool_hooks=tool_hooks(context),
         markdown=True,
         # A verbatim system message, so the anti-injection rule is first and
         # stays first. Agno composes its own message from description and

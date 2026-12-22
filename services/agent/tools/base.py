@@ -78,6 +78,7 @@ See CLAUDE.md, "Nothing may block or be blocked across the eventlet boundary".
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import math
@@ -93,6 +94,8 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from database.agent_vault import mask
+from database.settings_db import paper_trading
+from services.agent import prompts, reordering
 from utils import real_threading
 from utils.logging import get_logger
 
@@ -596,6 +599,23 @@ def invalid_argument(field: str, reason: str, fix: str | None = None) -> NoRetur
     raise RetryAgentRun(message)
 
 
+def refuse_reordering(field: str, text: str) -> None:
+    """Refuse a document the trader approves by reading when a character in it
+    reorders how it reads (:mod:`services.agent.reordering`).
+
+    Raises:
+        RetryAgentRun: ``text`` holds one, named with its line.
+    """
+    where = reordering.first_reordering(text)
+    if where is not None:
+        invalid_argument(
+            field,
+            f"it holds an invisible character that reorders how text reads ({where}), so "
+            "what the trader reads may not be what is saved.",
+            "Remove it.",
+        )
+
+
 def strip_code_fence(text: str) -> str:
     """Remove a Markdown code fence wrapped around a tool argument.
 
@@ -786,6 +806,21 @@ def call_on_hub(fn: Callable[..., Any], *args: Any, hub_wait: float, **kwargs: A
     return outcome.get("value")
 
 
+def _on_paper(tool: Callable[..., Any]) -> Callable[..., Any]:
+    """``tool``, run inside ``paper_trading``: its orders and reads go to the sandbox.
+
+    ``functools.wraps`` keeps the name, docstring and signature agno builds the
+    tool's schema from, so a paper bot's model sees the same tools.
+    """
+
+    @functools.wraps(tool)
+    def on_paper(*args: Any, **kwargs: Any) -> Any:
+        with paper_trading():
+            return tool(*args, **kwargs)
+
+    return on_paper
+
+
 class OpenAlgoToolkit(Toolkit):
     """Base class for every agent toolkit.
 
@@ -854,7 +889,8 @@ class OpenAlgoToolkit(Toolkit):
         self.user_id = getattr(context, "user_id", None)
         self.surface: str = getattr(context, "surface", "chat") or "chat"
         self.trading_enabled: bool = bool(getattr(context, "trading_enabled", False))
-        self.analyzer_mode: bool = bool(getattr(context, "analyzer_mode", False))
+        self.paper: bool = bool(getattr(context, "paper", False))
+        self.analyzer_mode: bool = bool(getattr(context, "analyzer_mode", False)) or self.paper
         state = getattr(context, "session_state", None)
         self.session_state: dict[str, Any] = dict(state) if isinstance(state, Mapping) else {}
 
@@ -863,7 +899,7 @@ class OpenAlgoToolkit(Toolkit):
                 f"{type(self).__name__} was built with a context carrying no OpenAlgo api_key"
             )
 
-        tool_list = list(tools or [])
+        tool_list = [_on_paper(tool) if self.paper else tool for tool in tools or []]
         self.declared_tools: list[str] = [self._tool_name(tool) for tool in tool_list]
         confirmations = self._normalise_confirmations(requires_confirmation_tools)
 
@@ -1241,6 +1277,16 @@ class OpenAlgoToolkit(Toolkit):
             A JSON string of at most :data:`MAX_JSON_CHARS` characters.
         """
         return dumps_capped(obj, MAX_JSON_CHARS)
+
+    def wrap_result(self, tool: str, payload: Any, **attributes: Any) -> str:
+        """Serialise ``payload`` with :meth:`to_json` and wrap it as ``tool``'s result.
+
+        A payload with ``"ok": False`` is a call that did not do what it was
+        asked, and the block says so (``prompts.wrap_tool_result(failed=True)``),
+        whatever the capped JSON keeps of it.
+        """
+        failed = isinstance(payload, Mapping) and payload.get("ok") is False
+        return prompts.wrap_tool_result(tool, self.to_json(payload), failed=failed, **attributes)
 
     # -- audit ---------------------------------------------------------------
 

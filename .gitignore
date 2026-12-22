@@ -15,7 +15,6 @@ Thumbs.db
 .vscode/
 .superpowers/
 .idea/
-.claude/settings.json
 .claude/settings.local.json
 .python-version
 config.ini
@@ -51,8 +50,17 @@ db/strategy_encryption.key
 # The agent's own secret key (database/agent_vault.py)
 db/agent-vault/
 
+# Chat attachments and the media Agent connectors made (services/agent/media_store.py)
+db/attachments/
+
 # DB backup files (created by upgrade/rotate_pepper.py and other migrations)
 db/backups/
+
+# Agent bots' work folders and their homes (services/agent/commands/settings.py)
+db/agent_workspaces/
+
+# The newest release already announced to the alert channels (services/update_check)
+db/update_check.json
 
 # CSV Files (except specific data files)
 *.csv
@@ -65,6 +73,7 @@ db/backups/
 !strategies/test/data/*.csv
 !strategies/backtest/results_full/trades.csv
 !docs/migration/*.csv
+!test/fixtures/backtest/*.csv
 
 # Environments 
 .env 

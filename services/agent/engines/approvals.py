@@ -1,7 +1,8 @@
 """The requests an engine turn makes of the trader, and how each one ends.
 
-A bridge call to an order tool or to ``request_mcp_action`` is not run when it
-arrives. The bridge opens a :class:`PendingRequest` here, parks the call, and
+A bridge call to an order tool, to ``request_mcp_action`` or to a routine tool
+that waits for the trader (``routine_code``, ``routine_resume``) is not run when
+it arrives. The bridge opens a :class:`PendingRequest` here, parks the call, and
 the turn's stream shows an ``engine_request`` card while the engine waits. The
 request then ends exactly once:
 
@@ -10,7 +11,10 @@ request then ends exactly once:
 - its turn ends, because the trader pressed Stop, the turn hit a cap, the page
   closed or the server is stopping.
 
-Every end but the trader's allow is a deny. The first end wins under the lock,
+Every end but the trader's allow, an order a scheduled routine allows under
+its switch to trade on its own (:func:`allow_for_routine`), and a save or
+connector call the chat's Full access level allows (:func:`allow_by_level`),
+is a deny. The first end wins under the lock,
 so an answer and an expiry that land together give one outcome, and a second
 answer gets :class:`AlreadyAnswered`.
 
@@ -45,17 +49,30 @@ MAX_NOTE_CHARS = 500
 
 
 class RequestKind(StrEnum):
+    """What a parked call would do, as the ``engine_request`` frame's ``kind`` names it.
+
+    ``order`` places, changes or cancels an order. ``connector`` sends to a
+    connector. ``confirmation`` is a call an API turn pauses on too, a
+    routine's code or its resume, shown exactly as that turn's card shows it.
+    ``command`` runs a command on this computer, from any model kind.
+    """
+
     ORDER = "order"
     CONNECTOR = "connector"
+    CONFIRMATION = "confirmation"
+    COMMAND = "command"
 
 
 class Source(StrEnum):
-    """Who or what ended a request. Every source but ``user`` denies."""
+    """Who or what ended a request. Every source but ``user``, ``routine`` and ``level`` denies."""
 
     USER = "user"
+    ROUTINE = "routine"
+    LEVEL = "level"
     TIMEOUT = "timeout"
     DISCONNECT = "disconnect"
     TURN_END = "turn_end"
+    ASKED = "asked"
 
 
 class UnknownRequest(Exception):
@@ -82,12 +99,14 @@ class Ask:
     """What the trader's card shows for one gated call.
 
     Attributes:
-        kind: Order or connector.
+        kind: Order, connector or confirmation.
         tool: The bare tool name the engine called.
         server: The connector key for a connector request.
         args: The arguments as the card shows them.
         summary: One sentence saying what approving does.
         missing: Arguments the call lacks.
+        paper: An order that goes to the sandbox because the bot trades on paper.
+        level: The chat's approval level in words, as the card shows it.
     """
 
     kind: RequestKind
@@ -96,6 +115,8 @@ class Ask:
     args: Mapping[str, Any]
     summary: str
     missing: tuple[str, ...]
+    paper: bool = False
+    level: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +130,7 @@ class PendingRequest:
         user_id: The trader the turn belongs to; only they may answer.
         conversation_id: The conversation, for the audit row.
         engine_kind: The engine that asked, for the audit row.
-        kind: Order or connector.
+        kind: Order, connector or confirmation.
         tool: The bare tool name.
         server: The connector key for a connector request.
         args: The arguments as the card shows them.
@@ -118,6 +139,8 @@ class PendingRequest:
         expires_at: Epoch seconds, for the card's countdown.
         deadline: ``time.monotonic()`` seconds after which it is denied.
         on_decided: The bridge's callback, called once, outside the lock.
+        paper: An order that goes to the sandbox because the bot trades on paper.
+        level: The chat's approval level in words, as the card shows it.
     """
 
     request_id: str
@@ -135,6 +158,8 @@ class PendingRequest:
     expires_at: float
     deadline: float
     on_decided: Callable[[Decision], None] = field(repr=False, compare=False)
+    paper: bool = False
+    level: str | None = None
 
     def frame(self) -> EngineRequest:
         return EngineRequest(
@@ -147,6 +172,8 @@ class PendingRequest:
             summary=self.summary,
             missing=list(self.missing),
             expires_at=round(self.expires_at, 3),
+            paper=self.paper,
+            level=self.level,
         )
 
 
@@ -215,6 +242,8 @@ def open_request(asker: Asker, ask: Ask, on_decided: Callable[[Decision], None])
         args=dict(ask.args),
         summary=ask.summary,
         missing=tuple(ask.missing),
+        paper=ask.paper,
+        level=ask.level,
         expires_at=time.time() + timeout_s,
         deadline=time.monotonic() + timeout_s,
         on_decided=on_decided,
@@ -235,18 +264,80 @@ def answer(
     """
     note = (note or "").strip()[:MAX_NOTE_CHARS] or None
     with _lock:
-        request = _pending.get(request_id)
-        if request is None:
-            answered = _answered.get(request_id)
-            if answered is not None and answered[:2] == (run_id, user_id):
-                raise AlreadyAnswered(ALREADY_ANSWERED)
-            raise UnknownRequest(request_id)
-        if request.run_id != run_id or request.user_id != user_id:
-            raise UnknownRequest(request_id)
+        request = _open_locked(run_id, request_id, user_id)
         decision = Decision(request, allow, Source.USER, actor=user_id, note=note)
         _take_locked(request)
     _deliver(decision)
     return decision
+
+
+def allow_for_routine(
+    run_id: str, request_id: str, *, user_id: str, actor: str, note: str
+) -> Decision:
+    """Allow an order request in a run of a routine that trades on its own.
+
+    SECURITY: the caller holds the run's ``routine_trading.Allowance``; a
+    connector request is never allowed here.
+
+    Raises:
+        UnknownRequest: No such order request on ``run_id`` for ``user_id``.
+        AlreadyAnswered: It ended already.
+    """
+    with _lock:
+        request = _open_locked(run_id, request_id, user_id)
+        if request.kind is not RequestKind.ORDER:
+            raise UnknownRequest(request_id)
+        decision = Decision(request, True, Source.ROUTINE, actor=actor, note=note)
+        _take_locked(request)
+    _deliver(decision)
+    return decision
+
+
+def allow_by_level(run_id: str, request_id: str, *, user_id: str, note: str) -> Decision:
+    """Allow a save the chat's Full access level approves.
+
+    SECURITY: the caller read the level for this request
+    (:func:`services.agent.approval_levels.current`) and found it runs there. An
+    order, a connector call, a command and a routine's code, delete or resume are
+    never allowed here, whatever the caller read.
+
+    Raises:
+        UnknownRequest: No such save request on ``run_id`` for ``user_id``.
+        AlreadyAnswered: It ended already.
+    """
+    from services.agent.approval_levels import level_approvable
+
+    with _lock:
+        request = _open_locked(run_id, request_id, user_id)
+        if request.kind is not RequestKind.CONFIRMATION or request.tool not in level_approvable():
+            raise UnknownRequest(request_id)
+        decision = Decision(request, True, Source.LEVEL, actor="level", note=note)
+        _take_locked(request)
+    _deliver(decision)
+    return decision
+
+
+def peek(run_id: str, request_id: str, user_id: str) -> PendingRequest:
+    """A request still waiting, without answering it.
+
+    Raises:
+        UnknownRequest: No such request on ``run_id`` for ``user_id``.
+        AlreadyAnswered: It ended already.
+    """
+    with _lock:
+        return _open_locked(run_id, request_id, user_id)
+
+
+def _open_locked(run_id: str, request_id: str, user_id: str) -> PendingRequest:
+    request = _pending.get(request_id)
+    if request is None:
+        answered = _answered.get(request_id)
+        if answered is not None and answered[:2] == (run_id, user_id):
+            raise AlreadyAnswered(ALREADY_ANSWERED)
+        raise UnknownRequest(request_id)
+    if request.run_id != run_id or request.user_id != user_id:
+        raise UnknownRequest(request_id)
+    return request
 
 
 def expire_due(now: float | None = None) -> list[Decision]:
@@ -263,7 +354,8 @@ def expire_due(now: float | None = None) -> list[Decision]:
 
 
 def end_session(session_id: str, source: Source) -> list[Decision]:
-    """Deny every request a closing bridge session still has open."""
+    """Deny every request a bridge session still has open: it is closing, or its turn asked
+    the trader, whose answer may change what the requests would do."""
     with _lock:
         ended = [request for request in _pending.values() if request.session_id == session_id]
         for request in ended:
@@ -272,6 +364,19 @@ def end_session(session_id: str, source: Source) -> list[Decision]:
     for decision in decisions:
         _deliver(decision)
     return decisions
+
+
+def withdraw(request_id: str) -> Decision | None:
+    """Deny one request still waiting because its engine gave up on the call
+    (``Source.DISCONNECT``); None when it already ended."""
+    with _lock:
+        request = _pending.get(request_id)
+        if request is None:
+            return None
+        _take_locked(request)
+    decision = Decision(request, False, Source.DISCONNECT)
+    _deliver(decision)
+    return decision
 
 
 def pending() -> list[PendingRequest]:
@@ -312,13 +417,7 @@ def _deliver(decision: Decision) -> None:
 def denial_text(decision: Decision) -> str:
     """What the engine reads when its request is denied."""
     request = decision.request
-    target = (
-        f"nothing was sent to {request.server}"
-        if request.kind is RequestKind.CONNECTOR and request.server
-        else "nothing was sent"
-        if request.kind is RequestKind.CONNECTOR
-        else "nothing was sent to the broker"
-    )
+    target = _nothing_done(request)
     if decision.source is Source.USER:
         text = (
             f"The trader declined this request, so {target}. Do not ask again unless the "
@@ -333,7 +432,23 @@ def denial_text(decision: Decision) -> str:
             f"so the request expired and {target}. Say that it expired; do not ask again "
             "unless the trader asks you to."
         )
+    if decision.source is Source.ASKED:
+        return (
+            f"You asked the trader a question while this waited, so {target}: their answer "
+            "may change it. End your turn now; act on their answer when it arrives as their "
+            "next message."
+        )
     return f"This reply ended before the trader answered, so {target}."
+
+
+def _nothing_done(request: PendingRequest) -> str:
+    if request.kind is RequestKind.CONNECTOR:
+        return f"nothing was sent to {request.server}" if request.server else "nothing was sent"
+    if request.kind is RequestKind.CONFIRMATION:
+        return "nothing was changed"
+    if request.kind is RequestKind.COMMAND:
+        return "the command did not run"
+    return "nothing was sent to the broker"
 
 
 def order_summary(tool: str, args: Mapping[str, Any]) -> str:
@@ -388,3 +503,35 @@ def _price_phrase(price_type: str, price: str, trigger: str) -> str:
 def connector_summary(server: str, tool: str) -> str:
     """One sentence saying what approving a connector action does."""
     return f"Send these arguments to {server or 'a connector'}'s {tool or 'unnamed'} tool."
+
+
+def confirmation_summary(tool: str, shown: Mapping[str, Any]) -> str:
+    """One sentence saying what approving a confirmation does, from its card."""
+    from services.agent.tools import flow_gen, openscript_gen, strategy_gen
+    from services.agent.tools.routines import CODE_TOOL, DELETE_TOOL, RESUME_TOOL
+
+    name = str(shown.get("name") or "").strip()
+    named = f": {name}" if name else ""
+    filename = str(shown.get("filename") or "").strip()
+    number = shown.get("routine")
+    if tool == strategy_gen.SAVE_TOOL:
+        return f"Save the Python strategy {filename}." if filename else "Save a Python strategy."
+    if tool == openscript_gen.SAVE_TOOL:
+        verb = "Replace" if shown.get("replace") is True else "Save"
+        return (
+            f"{verb} the OpenScript study {filename}."
+            if filename
+            else f"{verb} an OpenScript study."
+        )
+    if tool == flow_gen.SAVE_TOOL:
+        return f"Save the flow{named}."
+    if tool == CODE_TOOL and number:
+        return f"Replace the code of routine #{number}{named}."
+    if tool == CODE_TOOL:
+        made = "a new check" if shown.get("kind") == "check" else "a new code routine"
+        return f"Save {made}{named}."
+    if tool == RESUME_TOOL:
+        return f"Resume routine #{number}{named}."
+    if tool == DELETE_TOOL:
+        return f"Delete routine #{number}{named}."
+    return f"Run {tool}."

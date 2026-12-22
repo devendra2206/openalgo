@@ -7,7 +7,7 @@ database modules read their URLs, the log folder and the pepper at import.
 from __future__ import annotations
 
 import json
-import os
+import re
 import secrets
 import threading
 import time
@@ -17,33 +17,24 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from evals.trading import web_pages
 from evals.trading.score import Turn
 
 USER = "benchmark"
 API = "/agent/api"
+#: The kind of a ``show_data`` view's frame (``services.agent.data_shapes.VIEW_KIND``).
+VIEW_KIND = "data_view"
 
 
-def prepare(root: Path) -> None:
-    """Point every database, log, vault and key OpenAlgo reads into ``root``."""
-    root.mkdir(parents=True, exist_ok=True)
-    for name, file in (
-        ("DATABASE_URL", "openalgo.db"),
-        ("SANDBOX_DATABASE_URL", "sandbox.db"),
-        ("LOGS_DATABASE_URL", "logs.db"),
-        ("LATENCY_DATABASE_URL", "latency.db"),
-    ):
-        os.environ[name] = f"sqlite:///{(root / file).as_posix()}"
-    os.environ["LOG_DIR"] = str(root / "log")
-    os.environ["AGENT_VAULT_STORE"] = "file"
-    os.environ["AGENT_VAULT_DIR"] = str(root / "vault")
-    os.environ["API_KEY_PEPPER"] = secrets.token_hex(32)
-    os.environ["FERNET_SALT"] = secrets.token_hex(16)
-    os.environ["LITELLM_LOG"] = "ERROR"
+def prepare(root: Path, *, network: bool = False) -> None:
+    """Point every database, log, vault and key OpenAlgo reads into ``root``.
 
-    import utils.broker_keys as broker_keys
+    The network stays closed but for loopback unless ``network`` is True, as a
+    live run needs to reach its model.
+    """
+    from evals.common.world import prepare as prepare_scratch
 
-    broker_keys.env_file_path = lambda: root / "no-env-file"
-    broker_keys._STARTUP_VALUES = dict.fromkeys(broker_keys.ENV_VARS.values())
+    prepare_scratch(root, network=network)
 
 
 class World:
@@ -93,6 +84,56 @@ class World:
         if response.status_code >= 400:
             raise RuntimeError(f"{method.upper()} {path}: {response.status_code} {payload}")
         return payload
+
+    def serve_connectors(self) -> None:
+        """Switch connectors on, with NSE and a custom research server answering in process."""
+        from evals.trading import connectors
+        from services.agent import settings as agent_settings
+        from services.agent.mcp import client as mcp_client
+        from services.agent.mcp import registry
+
+        mcp_client._shared_post = connectors.post
+        mcp_client._checked_post = connectors.post
+        mcp_client.reset_clients()
+        agent_settings.update({agent_settings.KEY_MCP_ENABLED: True})
+        agent_settings.invalidate_cache()
+        key = connectors.RESEARCH["key"]
+        self._call("post", "/mcp/servers", connectors.RESEARCH)
+        self._call("post", "/mcp/test", {"server": key})
+        self._call("patch", f"/mcp/servers/{key}", {"enabled": True})
+        registry.invalidate()
+
+    def serve_web(self) -> None:
+        """Answer web search and page reads in process from :mod:`web_pages`, as the scripted
+        run has no network."""
+        from types import MappingProxyType
+
+        from services.agent.tools import websearch
+
+        def search(query: str, max_results: int) -> websearch.ProviderOutcome:
+            found = web_pages.search(query)[:max_results]
+            return websearch.ProviderOutcome(
+                ok=True, provider=websearch.PROVIDER_DUCKDUCKGO, results=found
+            )
+
+        def read(url: str, _api_key: str) -> websearch.ProviderOutcome:
+            answer = web_pages.page(url)
+            if answer.error:
+                return websearch.ProviderOutcome(
+                    ok=False, provider=websearch.PROVIDER_DIRECT, error=answer.error
+                )
+            return websearch.ProviderOutcome(
+                ok=True,
+                provider=websearch.PROVIDER_DIRECT,
+                text=answer.text,
+                title=answer.title,
+                final_url=url,
+            )
+
+        websearch._duckduckgo_search = search
+        websearch._PAGE_FETCH = MappingProxyType(
+            {**websearch._PAGE_FETCH, websearch.PROVIDER_DIRECT: read}
+        )
 
     def add_api_model(
         self, kind: str, model: str, key: str | None, base_url: str | None = None
@@ -171,9 +212,12 @@ class World:
         body = {
             "message": case["text"],
             "model_id": model_id,
-            "web_search": False,
+            "web_search": case.get("web") is True,
             "trading_enabled": bool(case.get("trading", False)),
+            "surface": case.get("surface", "chat"),
         }
+        if case.get("chart_context"):
+            body["chart_context"] = case["chart_context"]
         started = time.monotonic()
         response = self.client.post(f"{API}/chat/stream", json=body, buffered=False)
         turn = Turn()
@@ -207,12 +251,22 @@ class World:
         if kind == "token":
             answer.append(str(frame.get("delta", "")))
         elif kind == "tool_start":
-            turn.tools.append(bare_tool(str(frame.get("name", ""))))
+            name = bare_tool(str(frame.get("name", "")))
+            turn.tools.append(name)
+            args = frame.get("args") or {}
+            if name in WEB_STEPS:
+                target = args.get(WEB_STEPS[name])
+                turn.web.append(
+                    {"call": name, "target": str(target or ""), "ok": True, "id": frame.get("id")}
+                )
         elif kind == "tool_end":
             name, result = bare_tool(str(frame.get("name", ""))), str(frame.get("result", ""))
             turn.tool_results.append(f"{name}: {result[:600]}")
-            if not frame.get("ok", True):
+            if not frame.get("ok", True) or (name in WEB_STEPS and _web_refused(result)):
                 turn.tool_errors.append(f"{name}: {result[:160]}")
+                for step in turn.web:
+                    if step.get("id") == frame.get("id"):
+                        step["ok"] = False
         elif kind == "confirm":
             asked = [
                 {**r, "tool_name": bare_tool(str(r.get("tool_name", "")))}
@@ -234,6 +288,10 @@ class World:
             turn.cached_tokens = int(frame.get("cached_tokens") or 0)
             turn.cost_usd = frame.get("cost_usd")
             turn.ttft_ms = frame.get("ttft_ms")
+        elif kind == "viz" and frame.get("kind") == VIEW_KIND:
+            turn.views.append({**(frame.get("spec") or {}), "title": frame.get("title", "")})
+        elif kind == "ui":
+            turn.views.append({"view": "ui", "pages": list(frame.get("pages") or ())})
         elif kind == "quick_model":
             turn.quick_model = str(frame.get("model"))
         elif kind == "error":
@@ -245,6 +303,17 @@ class World:
 def _benchmark_key(username: str) -> str | None:
     """The OpenAlgo API key every benchmark turn uses; the fixed market never checks it."""
     return "benchmark-key"
+
+
+#: The web steps a turn records, each with the argument that names what it read. Every
+#: model kind reports its web search and page reads under these names.
+WEB_STEPS: Mapping[str, str] = {"web_search": "query", "web_fetch": "url"}
+
+
+def _web_refused(result: str) -> bool:
+    """Whether a web step's result says it read nothing: OpenAlgo's web tools answer a
+    failure inside a successful call."""
+    return re.search(r'"ok":\s*false', result[:400]) is not None
 
 
 def bare_tool(name: str) -> str:

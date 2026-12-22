@@ -131,4 +131,8 @@ def register_all():
     # Fork: Telegram failure-only alerts (subscribers/telegram_failure_subscriber.py).
     telegram_failure_subscriber.register(bus)
 
+    from services.agent.view_reads import hear_orders
+
+    hear_orders()
+
     logger.debug("EventBus: all subscribers registered")
