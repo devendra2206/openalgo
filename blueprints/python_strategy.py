@@ -48,6 +48,7 @@ from database.market_calendar_db import (
     is_market_holiday,
     is_market_open,
 )
+from limiter import limiter
 from utils import runtime, stream_registry
 from utils.constants import CRYPTO_EXCHANGES
 from utils.db_sessions import releases_scoped_sessions
@@ -57,6 +58,16 @@ from utils.shutdown import register_shutdown_hook
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Fork: the routes a strategy subprocess authenticates to with its API key.
+# Every other API-key route in the platform is rate limited, so one that is
+# not is where API keys could be tried without being slowed down. Limited per
+# client address, and every local script shares one address. Live scripts
+# send their P&L, errors and polls to strategy_reporting
+# (STRATEGY_REPORTING_PORT), not here; only _strategy_platform_client's
+# trade-closed notice reaches this app, once per closed leg. 300 a minute per
+# route stays far above that.
+STRATEGY_API_KEY_RATE_LIMIT = "300 per minute"
 
 # Create blueprint with /python route
 python_strategy_bp = Blueprint("python_strategy_bp", __name__, url_prefix="/python")
@@ -3460,6 +3471,7 @@ def _empty_pnl_snapshot():
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/pnl", methods=["POST"])
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_push_pnl(strategy_id):
     """Push endpoint: a RUNNING STRATEGY SUBPROCESS calls this each cycle to
     report its own computed PnL. Not session-authenticated (the caller is a
@@ -3524,6 +3536,7 @@ def api_get_pnl(strategy_id):
 # ---------------------------------------------------------------------------
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/errors", methods=["POST"])
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_push_leg_error(strategy_id):
     """Push endpoint: a RUNNING STRATEGY SUBPROCESS calls this the moment a
     leg enters (or is resolved out of) error mode. Same API-key auth as
@@ -3583,6 +3596,7 @@ def api_get_leg_errors(strategy_id):
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/trade_closed", methods=["POST"])
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_push_trade_closed(strategy_id):
     """Push endpoint: a RUNNING STRATEGY SUBPROCESS calls this right after
     writing a closed-leg row to trades_{strategy_id}.csv (see
@@ -3612,15 +3626,13 @@ def api_push_trade_closed(strategy_id):
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/pending_action")
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_check_pending_action(strategy_id):
     """Pull endpoint: a RUNNING STRATEGY SUBPROCESS calls this only for a leg
     it currently has in error mode, to check whether the user has issued a
     Retry/Cancel/Manually-Completed action yet. Same API-key auth as the
     push endpoints -- the caller is a subprocess, not a browser."""
     apikey = request.args.get("apikey") or (request.get_json(silent=True) or {}).get("apikey")
-    leg_key = request.args.get("leg_key")
-    if not leg_key:
-        return jsonify({"status": "error", "message": "leg_key is required"}), 400
     if not apikey:
         return jsonify({"status": "error", "message": "apikey is required"}), 401
 
@@ -3629,6 +3641,10 @@ def api_check_pending_action(strategy_id):
     user_id = verify_api_key(apikey)
     if not user_id:
         return jsonify({"status": "error", "message": "Invalid API key"}), 401
+
+    leg_key = request.args.get("leg_key")
+    if not leg_key:
+        return jsonify({"status": "error", "message": "leg_key is required"}), 400
 
     ok, err_or_config = verify_strategy_ownership(strategy_id, user_id, return_config=True)
     if not ok:
@@ -3643,15 +3659,13 @@ def api_check_pending_action(strategy_id):
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/pending_action/ack", methods=["POST"])
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_ack_pending_action(strategy_id):
     """The strategy subprocess calls this once it has actually consumed a
     pending action, so a stale action can't be re-applied on a later,
     unrelated error for the same leg."""
     data = request.get_json(silent=True) or {}
     apikey = data.get("apikey")
-    leg_key = data.get("leg_key")
-    if not leg_key:
-        return jsonify({"status": "error", "message": "leg_key is required"}), 400
     if not apikey:
         return jsonify({"status": "error", "message": "apikey is required"}), 401
 
@@ -3660,6 +3674,10 @@ def api_ack_pending_action(strategy_id):
     user_id = verify_api_key(apikey)
     if not user_id:
         return jsonify({"status": "error", "message": "Invalid API key"}), 401
+
+    leg_key = data.get("leg_key")
+    if not leg_key:
+        return jsonify({"status": "error", "message": "leg_key is required"}), 400
 
     ok, err_or_config = verify_strategy_ownership(strategy_id, user_id, return_config=True)
     if not ok:
@@ -3736,6 +3754,7 @@ def api_request_force_exit(strategy_id):
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/force_exit")
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_check_force_exit(strategy_id):
     """Pull endpoint: a RUNNING STRATEGY SUBPROCESS calls this every cycle to
     check whether the user has requested a force exit. Same API-key auth as
@@ -3762,6 +3781,7 @@ def api_check_force_exit(strategy_id):
 
 
 @python_strategy_bp.route("/api/strategy/<strategy_id>/force_exit/complete", methods=["POST"])
+@limiter.limit(STRATEGY_API_KEY_RATE_LIMIT)
 def api_complete_force_exit(strategy_id):
     """The strategy subprocess calls this once every open leg has been
     force-closed and confirmed flat. This is what actually stops the
