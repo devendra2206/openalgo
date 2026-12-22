@@ -52,6 +52,7 @@ import {
 } from '@/hooks/useOptionChainLive'
 import { useSupportedExchanges } from '@/hooks/useSupportedExchanges'
 import { LG_UP_QUERY, TABLET_UP_QUERY, XL_UP_QUERY } from '@/lib/breakpoints'
+import { CallTimedOutError, createCallQueue } from '@/lib/callQueue'
 import { serverSentence } from '@/lib/serverSentence'
 import {
   type ChainIdentity,
@@ -128,16 +129,15 @@ interface LiveOptionContract {
  * (~150ms per serialized call × 5 = ~750ms on cold load) is acceptable
  * since every call here is backed by a broker fetch that already takes
  * ~150-250ms individually. Other pages keep their parallel behaviour.
+ *
+ * The queue outlives a visit to another page, so one call that never gets
+ * an answer would block every later call (the Expiry list stayed empty with
+ * no error until a full reload). Each call may hold the queue for at most
+ * QUEUED_CALL_TIMEOUT_MS; past that its caller gets CallTimedOutError and
+ * the next call starts.
  */
-let strategyBuilderCallChain: Promise<unknown> = Promise.resolve()
-function queuedFetch<T>(fn: () => Promise<T>): Promise<T> {
-  const next = strategyBuilderCallChain.then(fn, fn)
-  // Swallow errors on the chain so one failure doesn't break the next
-  // caller — each caller still sees its own rejection via the returned
-  // promise.
-  strategyBuilderCallChain = next.catch(() => undefined)
-  return next
-}
+const QUEUED_CALL_TIMEOUT_MS = 15_000
+const queuedFetch = createCallQueue(QUEUED_CALL_TIMEOUT_MS)
 
 export default function StrategyBuilder() {
   const { apiKey, user } = useAuthStore()
@@ -715,7 +715,14 @@ export default function StrategyBuilder() {
         }
       } catch (error) {
         if (!cancelled) {
-          showToast.error(serverSentence(error, 'Failed to fetch expiries'))
+          showToast.error(
+            serverSentence(
+              error,
+              error instanceof CallTimedOutError
+                ? 'Expiries did not load because the broker did not answer in time. Reload the page to try again.'
+                : 'Failed to fetch expiries'
+            )
+          )
         }
       }
     })()
