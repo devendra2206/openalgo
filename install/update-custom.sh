@@ -54,6 +54,15 @@ if ! command -v npm >/dev/null 2>&1; then
 else
     (
         cd "$FRONTEND_DIR"
+        # update.sh (run with sudo above) can leave node_modules owned by
+        # another user, and TypeScript's compiler refuses to load its platform
+        # package when it belongs to a different user than the rest of
+        # node_modules ("Refusing to load @typescript/typescript-linux-x64
+        # owned by a different user", seen 2026-12-22). npm runs as this user,
+        # so this user owns node_modules.
+        if [ -d node_modules ]; then
+            sudo chown -R "$(id -un)":"$(id -gn)" node_modules
+        fi
         npm install
         npm run build
     )
