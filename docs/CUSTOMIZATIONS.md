@@ -31,6 +31,33 @@ deployed strategy that sells an option with a hedge, and to any new one.
 
 ---
 
+## RULE: never assume, for every strategy, backtest and live script (author, 2026-12-20)
+
+**Claude does not decide anything the author's rules do not say.**
+
+1. **Before any code:** restate the author's rules, then list every point they
+   do not cover (expiry choice, day close, candle timing, strike, lot size,
+   missing data, costs). Each point needs proof from the data or a question to
+   the author.
+2. **Wait for a clear yes** before editing or running anything. A complaint, a
+   question or silence is not a yes.
+3. **Anything unverified is marked "NOT CHECKED"** and never stated as a fact.
+   This includes the reason given for an error or a missing trade.
+4. **An independent test shares no assumption with the code it tests.** Each
+   rule is checked by a different method against the market data or the
+   author's chart, on real dates that include holiday and expiry weeks.
+5. **A warning from a test is investigated, never explained away.** The
+   strategy is not called correct while one is open.
+6. **Live scripts:** no change without the author's yes, given after seeing the
+   proof.
+
+Why: a backtest took the last expiry of each month as the monthly. For April
+2025 that was the 30 April weekly, not the 24 April monthly. The checker used
+the same rule, so it agreed, and its missed-trade warning was wrongly blamed on
+missing data.
+
+---
+
 ## How to sync with upstream
 
 `main` must stay a byte-for-byte mirror of `upstream/main` at all times — it's
@@ -128,6 +155,48 @@ git push origin custom-strategies
 ```
 
 **Sync log:**
+- **2026-12-22**: 322 commits from upstream (tip `3256a8b5f`, platform 2.0.4.4),
+  merge commit `94c872da9`. 6 real conflicts, resolved by hand:
+  - `broker/fyers/streaming/fyers_token_converter.py` -- upstream now requests
+    symbol tokens in chunks (`_request_symbol_tokens`); the fork's rule (one
+    symbol sent, one returned: map the HSM token to the symbol we sent) moved
+    into that function.
+  - `services/option_chain_service.py` -- kept the fork's separate Step 2b
+    and MCX-with-embedded-expiry branch; took upstream's
+    `resolve_underlying_quote(..., expiry=final_expiry)` and
+    `no_underlying_future_message`.
+  - `subscribers/__init__.py` -- both: the fork's
+    `telegram_failure_subscriber.register(bus)` and upstream's `hear_orders()`.
+  - `frontend/src/pages/python-strategy/PythonStrategyIndex.tsx` -- upstream
+    rewrote the page (one row per strategy). Took its layout and put the
+    fork's Total PNL figure, Force Exit, PNL, Trades, "needs attention" and
+    the Today's Trades table back into the row.
+  - `.claude/skills/broker-integration/SKILL.md`,
+    `docs/design/31-utils-functionalities/README.md` -- kept the fork's
+    HTTP/1.1 note.
+  - **Upstream's security eval** now requires every route in
+    `evals/security/routes.json`. Commit `6ea3539e7` lists the 14 fork
+    `/python/api/strategy/...` routes, gives the seven API-key routes
+    `300 per minute` (`STRATEGY_API_KEY_RATE_LIMIT`), checks the API key
+    before `leg_key` in the two pending-action routes, and lists the Fyers
+    feed's `_token_last_seen` as not a credential.
+  - **Decision (author, 2026-12-22):** Telegram and WhatsApp stay
+    failure-only, with no "new OpenAlgo version" notices.
+    `test_update_check.py::test_telegram_and_whatsapp_receive_it_by_default`
+    fails on purpose because of it.
+  - Tests on this PC, failures not caused by the merge: `test_position_read_failure`
+    (upstream has no `sahi` spec), installer and Telegram async tests (fail on
+    pure upstream too), the LEAPS hedge simulations (51/72, 24/40) and
+    `test_monthly_expiry_rolls_to_next_month_when_20_days_or_fewer_remain`
+    (same before the merge), `theme.tokens.test.ts` (CRLF checkout) and
+    frontend tests under Node 26 (run them with
+    `NODE_OPTIONS=--no-experimental-webstorage`; CI uses Node 22). Not
+    looked at: `test_agent_needs_you_pings`, `test_agent_no_dead_ends`.
+    pytest-xdist no longer works on this suite (random parameter ids); run
+    file groups in parallel processes instead.
+  - Same day, commit `05b569422`: Strategy Builder's request queue gives each
+    request 15 seconds (`frontend/src/lib/callQueue.ts`), after the Expiry
+    list stayed empty on algodev until a full reload.
 - **2026-12-06**: 76 commits from upstream (tip `4e766cb36`, platform 2.0.4.0,
   SDK `openalgo` unchanged at 2.4.1; LiteLLM 1.112.2, new `keyring`, filelock
   constraint 4.3.0; agent engines, device sign-in, Zerodha/Kotak/Angel/Fyers
